@@ -1,518 +1,502 @@
+"""
+Gradio interface: one Transcribe screen (any model from one menu), Projects and Settings,
+plus the subtitle editor mounted at /editor.
+"""
 import os
 import sys
 
-def blockPrint():
-	sys.stdout = open(os.devnull, 'w')
-	# sys.stderr = open(os.devnull, 'w')
-def enablePrint():
-	sys.stdout = sys.__stdout__
-	# sys.stderr = sys.__stderr__
-
-blockPrint()
+_stdout = sys.stdout
+sys.stdout = open(os.devnull, "w")  # silence import-time noise from gradio/torch/whisperx
 import gradio as gr
 import torch
 import whisperx
-import gc
+sys.stdout = _stdout
+
 import argparse
-import threading
-import inspect
-import time
+import gc
 import html
-import json
-import subprocess
+import threading
+import time
 from pathlib import Path
-enablePrint()
-from .models import load_custom_model, load_parakeet_model, download_models, DEFAULT_DOWNLOADS, HAS_NEMO, PARAKEET, LANG_CODES
-from typing import Optional, Tuple, Callable
-from .config import read_config_value, write_config_value, LANG, LANG_DICT, MSG, MODELS_DIR
-from .utils import *  # noqa: F403
+
 from . import editor as editor_api
+from .config import LANG, LANG_DICT, MODELS_DIR, MSG, read_config_value, write_config_value
+from .models import (DEFAULT_DOWNLOADS, HAS_NEMO, LANG_CODES, PARAKEET, download_models, load_align_model,
+					 load_custom_model, load_parakeet_model)
+from .utils import create_save_folder, format_alignments, list_models
 
-# ensure gpu_support has correct value
-gpu_support, error = read_config_value("gpu_support")
-if gpu_support is False:
-	write_config_value("gpu_support", "false")
-	gpu_support = "false"
-if error or gpu_support not in ("false", "cuda", "rocm", "mps"):
-	# Check for Apple Silicon MPS
-	if torch.backends.mps.is_available():
-		write_config_value("gpu_support", "mps")
-	# Check for NVIDIA GPU
-	elif sys.platform != "darwin":  # Skip nvidia-smi check on macOS
-		try:
-			result = subprocess.run(["nvidia-smi"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-			if result.returncode == 0:
-				write_config_value("gpu_support", "cuda")
-			else:
-				result = subprocess.run("lspci | grep -i 'amdgpu'", shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-				if result.returncode == 0:
-					write_config_value("gpu_support", "rocm")
-				else:
-					write_config_value("gpu_support", "false")
-		except FileNotFoundError:
-			write_config_value("gpu_support", "false")
-	else:
-		write_config_value("gpu_support", "false")
-
-# global variables
-ALIGN_LANGS = ["en", "fr", "de", "es", "it", "ja", "zh", "nl", "uk", "pt", "ar", "cs", "ru", "pl", "hu", "fi", "fa", "el", "tr", "da", "he", "vi", "ko", "ur", "te", "hi", "ca", "ml", "no", "nn"]
-g_model = None
-g_model_a = None
-g_model_a_metadata = None
-g_params = {}
-g_last = None  # last transcription, for "Review in editor"
+SAMPLE_RATE = 16000
+ALIGN_LANGS = editor_api.ALIGN_LANGS
+# languages Parakeet TDT 0.6B v3 was trained on
+PARAKEET_LANGS = {"bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl",
+				  "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk"}
+CODE_TO_NAME = {}
+for _name, _code in LANG_CODES.items():
+	CODE_TO_NAME.setdefault(_code, _name)
+LANGUAGE_CHOICES = [("Detect automatically", "auto")] + sorted(
+	((n.title(), c) for c, n in CODE_TO_NAME.items()), key=lambda x: x[0])
 example_path = Path("examples") / "coffe_break_example.mp3"  # shown as an example when present
+MEDIA_TYPES = [".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".mp4", ".mkv", ".mov", ".avi", ".webm"]
 
-def release_whisper():
+
+# ---------- hardware and smart defaults ----------
+
+def detect_hardware() -> dict:
 	"""
-	Release the whisper model from memory.
+	GPU name/memory and the defaults that suit it (model, batch size, keep models loaded).
 	"""
-	global g_model, g_params
-	del g_model
-	if g_params.get("device", None) == "gpu":
+	if torch.cuda.is_available():
+		props = torch.cuda.get_device_properties(0)
+		vram = props.total_memory / 1024 ** 3
+		return {"device": "gpu", "label": f"{props.name} · {vram:.0f} GB", "vram": vram,
+				"model": "large-v3-turbo" if vram >= 6 else "small",
+				"batch": 16 if vram >= 10 else 8 if vram >= 6 else 4,
+				"keep_loaded": vram >= 10}
+	mac = sys.platform == "darwin"
+	return {"device": "cpu", "label": "Apple Silicon CPU" if mac else "CPU only", "vram": 0,
+			"model": "base", "batch": 4, "keep_loaded": True}
+
+
+HW = detect_hardware()
+
+
+def model_choices() -> list[tuple[str, str]]:
+	"""Every model the app can run, for the single model menu."""
+	choices = [
+		("Whisper large-v3 turbo · fast and accurate", "large-v3-turbo"),
+		("Whisper large-v3 · most accurate", "large-v3"),
+		("Whisper medium", "medium"),
+		("Whisper small", "small"),
+		("Whisper base · fast", "base"),
+		("Whisper tiny · fastest", "tiny"),
+	]
+	if HAS_NEMO:
+		choices.insert(1, ("Parakeet v3 · 25 European languages, very fast", PARAKEET))
+	choices += [(f"{m} · Hugging Face", m) for m in list_models() if m != PARAKEET]
+	return choices
+
+
+def model_kind(model: str) -> str:
+	"""'parakeet', 'hf' (a Hugging Face Whisper id) or 'whisper' (a faster-whisper size)."""
+	if "parakeet" in model.lower():
+		return "parakeet"
+	return "hf" if "/" in model else "whisper"
+
+
+# ---------- model management ----------
+
+g_model, g_model_key = None, None
+g_align, g_align_lang = None, None
+g_lid = None  # tiny Whisper used only to detect the language for models that cannot
+
+
+def release_models() -> str:
+	"""Free every loaded model (GPU memory too)."""
+	global g_model, g_model_key, g_align, g_align_lang, g_lid
+	g_model = g_model_key = g_align = g_align_lang = g_lid = None
+	gc.collect()
+	if torch.cuda.is_available():
 		torch.cuda.empty_cache()
-	else:
-		gc.collect()
+	return "Models released from memory."
+
+
+def _load_asr(model: str, device: str, compute: str, beam_size: int, hint: str):
+	"""Load (or reuse) the speech-recognition model."""
+	global g_model, g_model_key
+	kind = model_kind(model)
+	if compute == "auto":
+		compute = {"whisper": "float16" if device == "cuda" else "int8",
+				   "hf": "float16" if device == "cuda" else "float32"}.get(kind, "float32")
+	if device == "cpu" and compute == "float16":
+		compute = "int8" if kind == "whisper" else "float32"  # half precision is slow or unsupported on CPU
+	if kind == "hf" and compute.startswith("int8"):
+		compute = "float16" if device == "cuda" else "float32"
+	key = (model, device, compute, beam_size, hint if kind == "whisper" else "")
+	if g_model is not None and g_model_key == key:
+		return g_model
 	g_model = None
-	print(MSG["whisper_released"])
-
-def release_align():
-	"""
-	Release the alignment model from memory.
-	"""
-	global g_model_a, g_params
-	del g_model_a
-	if g_params.get("device", None) == "gpu":
-		torch.cuda.empty_cache()
+	gc.collect()
+	if kind == "whisper":
+		g_model = whisperx.load_model(model, device, compute_type=compute, download_root=str(MODELS_DIR / "whisperx"),
+									  asr_options={"beam_size": beam_size, "hotwords": hint or None})
+	elif kind == "parakeet":
+		g_model = load_parakeet_model(model, device)
 	else:
-		gc.collect()
-	g_model_a = None
-	print(MSG["align_released"])
+		g_model = load_custom_model(model, device, compute_type=compute, beam_size=beam_size,
+									download_root=str(MODELS_DIR / "custom"))
+	g_model_key = key
+	return g_model
 
-def release_memory_models():
-	"""
-	Release both models from memory.
-	"""
-	global g_model, g_model_a, g_params
-	del g_model, g_model_a
-	if g_params.get("device", None) == "gpu":
-		torch.cuda.empty_cache()
-	else:
-		gc.collect()
-	g_model = None
-	g_model_a = None
-	print(MSG["both_released"])
 
-def get_args_str(func: Callable) -> list:
-	"""
-	Get the names of the arguments of a function.
-	"""
-	return list(inspect.signature(func).parameters)
+def detect_language(audio, device: str) -> tuple[str, float]:
+	"""Language of the first 30 s with Whisper tiny (for Parakeet, which has no language detection)."""
+	global g_lid
+	if g_lid is None:
+		from faster_whisper import WhisperModel
+		g_lid = WhisperModel("tiny", device=device, compute_type="float16" if device == "cuda" else "int8",
+							 download_root=str(MODELS_DIR / "whisperx"))
+	lang, prob, _ = g_lid.detect_language(audio[: 30 * SAMPLE_RATE])
+	return lang, prob
 
-def get_params(
-		func: Callable,
-		values: list
-) -> dict:
-	"""
-	Get the parameters of a function as a dictionary.
-	"""
-	keys = get_args_str(func)
-	return {k: values[k] for k in keys}
 
-def same_params(
-		params1: dict,
-		params2: dict,
-		*args
-) -> bool:
+def _align(segments, audio, lang: str, device: str):
+	"""Word timestamps, reusing the alignment model when the language is unchanged."""
+	global g_align, g_align_lang
+	_ensure_align(lang, device)
+	model, meta = g_align
+	return whisperx.align(segments, model, meta, audio, device, return_char_alignments=False)
+
+
+def _ensure_align(lang: str, device: str) -> None:
+	"""Load the alignment model for a language unless it is already loaded."""
+	global g_align, g_align_lang
+	if g_align is None or g_align_lang != (lang, device):
+		g_align = None
+		g_align = load_align_model(lang, device)
+		g_align_lang = (lang, device)
+
+
+# ---------- transcription ----------
+
+def _clock(seconds: float) -> str:
+	m, s = divmod(int(round(seconds)), 60)
+	h, m = divmod(m, 60)
+	return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _media_list(media_files, media_path: str) -> list[tuple[str, bool]]:
 	"""
-	Check if two sets of parameters are the same.
-	If args are provided, only check the specified parameters.
+	Files to transcribe as (path, uploaded): uploads, plus paths typed one per line (a folder means every
+	audio/video file in it). Uploaded files are copied into editor projects; files on disk are used in place.
 	"""
-	if args:
-		return all(params1.get(arg, None) == params2.get(arg, None) for arg in args)
-	else:
-		return params1 == params2
-
-def transcribe_whisperx(
-		model_name: str,
-		audio_path: str,
-		micro_audio: tuple,
-		device: str,
-		batch_size: int,
-		compute_type: str,
-		language: str,
-		chunk_size: int,
-		beam_size: int,
-		release_memory: bool,
-		save_root: Optional[str],
-		save_audio: bool,
-		save_transcription: bool,
-		save_alignments: bool,
-		save_in_subfolder: bool,
-		preserve_name: bool,
-		alignments_format: str,
-		hint_words: str = ""
-) -> Tuple[str, str, str, str]:
-	"""
-	Transcribe an audio file using the WhisperX model.
-	hint_words: names/terms Whisper should expect (faster-whisper hotwords).
-		Returns the transcription and sentence-level alignments.
-	"""
-	print(MSG["inputs_received"])
-	if device == "gpu":
-		device = "cuda"
-	params = get_params(transcribe_whisperx, locals())
-	global g_model, g_params
-
-	if not same_params(params, g_params, "language"):
-		print(MSG["lang_changed"])
-		release_align()
-
-	if not same_params(params, g_params, "model_name", "device", "compute_type", "beam_size", "hint_words") or g_model is None:
-		if g_model is not None:
-			print(MSG["params_changed"])
-			release_whisper()
-		print(MSG["loading_model"])
-		blockPrint()
-		g_model = whisperx.load_model(model_name, device, compute_type=compute_type, asr_options={"beam_size": beam_size, "hotwords": hint_words.strip() or None}, download_root=str(MODELS_DIR / "whisperx"))
-		enablePrint()
-	g_params = params
-
-	return _transcribe()
-
-def transcribe_custom(
-		model_name: str,
-		audio_path: str,
-		micro_audio: tuple,
-		device: str,
-		batch_size: int,
-		compute_type: str,
-		language: str,
-		chunk_size: int,
-		beam_size: int,
-		release_memory: bool,
-		save_root: Optional[str],
-		save_audio: bool,
-		save_transcription: bool,
-		save_alignments: bool,
-		save_in_subfolder: bool,
-		preserve_name: bool,
-		alignments_format: str
-) -> Tuple[str, str, str, str]:
-	"""
-	Transcribe an audio file using a custom Whisper model.
-		Returns the transcription and sentence-level alignments.
-	"""
-	print(MSG["inputs_received"])
-	if device == "gpu":
-		device = "cuda"
-	if device == "cpu" and compute_type == "float16":
-		compute_type = "float32"  # half precision is slow or unsupported on CPU (Macs, PCs without NVIDIA)
-	params = get_params(transcribe_custom, locals())
-	global g_model, g_params
-
-	if not same_params(params, g_params, "language", "device"):
-		print(MSG["lang_changed"])
-		release_align()
-
-	if not same_params(params, g_params, "model_name", "device", "compute_type", "beam_size") or g_model is None:
-		if g_model is not None:
-			print(MSG["params_changed"])
-			release_memory_models()
-		print(MSG["loading_model"])
-		blockPrint()
-		if "parakeet" in model_name.lower():
-			g_model = load_parakeet_model(model_name, device)
+	items = [(f, True) for f in (media_files or [])]
+	paths = [p.strip().strip('"') for p in (media_path or "").splitlines() if p.strip()]
+	if paths and not editor_api.ALLOW_LOCAL_PATHS:
+		raise gr.Error("Opening files by path is turned off while the app is shared.")
+	for p in paths:
+		if os.path.isdir(p):
+			items += [(str(f), False) for f in sorted(Path(p).iterdir()) if f.suffix.lower() in MEDIA_TYPES]
+		elif os.path.isfile(p):
+			items.append((p, False))
 		else:
-			g_model = load_custom_model(model_name, device, compute_type=compute_type, beam_size=beam_size, download_root=str(MODELS_DIR / "custom"))
-		enablePrint()
-	g_params = params
+			raise gr.Error(f"Not found: {p}")
+	if not items:
+		raise gr.Error("Choose one or more files to transcribe, or enter a file or folder path.")
+	return items
 
-	return _transcribe()
 
-def _transcribe() -> Tuple[str, str, str, str]:
+def _short_error(e: Exception) -> str:
+	"""One readable line for an error (ffmpeg failures otherwise show its whole build banner)."""
+	text = str(e)
+	if "Failed to load audio" in text:
+		return "not a readable audio or video file"
+	lines = [line.strip() for line in text.splitlines() if line.strip()]
+	return (lines[-1] if lines else type(e).__name__)[:200]
+
+
+def _transcribe_one(media: str, model: str, language: str, hint: str, device: str, compute: str, batch_size: int,
+					chunk_size: int, beam_size: int, step) -> dict:
+	"""Transcribe and align one file; step(fraction, text) reports progress within this file."""
+	kind = model_kind(model)
+	step(0.0, "Reading audio")
+	audio = whisperx.load_audio(media)  # ffmpeg decodes video too
+	duration = len(audio) / SAMPLE_RATE
+	notes = []
+	lang = None if language == "auto" else language
+	if lang is None and kind == "parakeet":
+		step(0.03, "Detecting the language")
+		lang, prob = detect_language(audio, device)
+		notes.append(f"detected {CODE_TO_NAME.get(lang, lang).title()} ({prob:.0%} sure)")
+	if kind == "parakeet" and lang and lang not in PARAKEET_LANGS:
+		notes.append(f"Parakeet was not trained on {CODE_TO_NAME.get(lang, lang).title()}; a Whisper model will do better")
+	if lang:  # load alignment before the ASR model: after Parakeet runs, loading it can fail (see load_align_model)
+		step(0.05, "Loading the word-alignment model")
+		_ensure_align(lang if lang in ALIGN_LANGS else "en", device)
+	step(0.08, f"Loading {model}")
+	asr = _load_asr(model, device, compute, beam_size, hint)
+	step(0.15, "Transcribing")
+	t0 = time.time()
+	if kind == "whisper":
+		result = asr.transcribe(audio, batch_size=batch_size, language=lang, chunk_size=chunk_size)
+	else:  # custom models take language names
+		result = asr.transcribe(audio, batch_size=batch_size, language=CODE_TO_NAME.get(lang) if lang else None,
+								chunk_size=chunk_size, print_progress=False)
+	time_asr = time.time() - t0
+	lang = result.get("language") or lang or "en"
+	align_lang = lang if lang in ALIGN_LANGS else "en"
+	if align_lang != lang:
+		notes.append(f"no word-alignment model for {CODE_TO_NAME.get(lang, lang).title()}, timings use English")
+	step(0.8, "Aligning words")
+	t0 = time.time()
+	aligned = _align(result["segments"], audio, align_lang, device)
+	return {"segments": aligned["segments"], "aligned": aligned, "lang": lang, "align_lang": align_lang,
+			"duration": duration, "time_asr": time_asr, "time_align": time.time() - t0, "notes": notes}
+
+
+def _with_memory_fallback(media, model, language, hint, device, compute, batch_size, chunk_size, beam_size, step) -> dict:
 	"""
-	Transcribe the audio file using the Whisper model.
-	Models and parameters should be loaded and stored globally before calling this function.
-		Returns the transcription and sentence-level alignments.
+	Run _transcribe_one; when the GPU runs out of memory, free the models and retry with half the batch size,
+	down to 1, then on the CPU. What was changed is added to the file's notes.
 	"""
-	global g_model, g_model_a, g_model_a_metadata, g_params, g_last
-	# Create save folder
-	save_dir = None
-	temp_dir = os.path.join("temp", str(int(time.time())))  # Use timestamp for temp dir
-	os.makedirs(temp_dir, exist_ok=True)
-	
-	if g_params["save_audio"] or g_params["save_transcription"] or g_params["save_alignments"]:
-		if g_params["save_root"] is not None and g_params["save_root"] != "":
-			save_root = g_params["save_root"]
-		else:
-			save_root = "outputs"
-		if g_params["save_in_subfolder"]:
-			save_dir = create_save_folder(save_root)
-		else:
-			save_dir = save_root
-
-	try:
-		# Load (and save) audio
-		audio = load_and_save_audio(g_params["audio_path"], g_params["micro_audio"], g_params["save_audio"], save_dir, g_params["preserve_name"])
-
-		# Transcription
-		if g_params["language"] == "auto": 
-			language = None
-		else:
-			language = g_params["language"]
-		time_transcribe = time.time()
-		print(MSG["starting_transcription"])
-		result = g_model.transcribe(audio, batch_size=g_params["batch_size"], language=language, chunk_size=g_params["chunk_size"], print_progress=True)
-		if "time" in result.keys():
-			time_transcribe = result["time"]
-		else:
-			time_transcribe = time.time() - time_transcribe
-		joined_text = " ".join([segment["text"].strip() for segment in result["segments"]])
-		if g_params["save_transcription"]:
-			if g_params["preserve_name"]:
-				audio_name = os.path.basename(g_params["audio_path"]).split(".")[0]
-				save_name = f"{audio_name}_transcription.txt"
-			else:
-				save_name = "transcription.txt"
-			save_transcription_to_txt(joined_text, save_dir, save_name)
-
-		if g_params["release_memory"]:
-			release_whisper()
-
-		# Word-level alignment
-		lang_used = result["language"]
-		if lang_used not in ALIGN_LANGS:
-			print(MSG["align_lang_not_supported"].format(lang_used))
-			lang_used = "en"
-		if g_model_a is None:
-			print(MSG["loading_align_model"])
-			g_model_a, g_model_a_metadata = whisperx.load_align_model(language_code=lang_used, device=g_params["device"], model_dir=str(MODELS_DIR / "alignment"))
-		print(MSG["aligning"])
-		time_align = time.time()
-		aligned_result = whisperx.align(result["segments"], g_model_a, g_model_a_metadata, audio, g_params["device"], return_char_alignments=False)
-		time_align = time.time() - time_align
-		g_last = {"media": g_params["audio_path"], "segments": aligned_result["segments"], "language": lang_used}
-		if g_params["save_alignments"]:
-			align_format = g_params["alignments_format"].lower()
-			if g_params["preserve_name"]:
-				audio_name = os.path.basename(g_params["audio_path"]).split(".")[0]
-				save_name = f"{audio_name}_timestamps." + align_format
-			else:
-				save_name = "timestamps." + align_format
-			if align_format == "json":
-				save_alignments_to_json(aligned_result, save_dir, save_name)
-			elif align_format == "srt":
-				subtitles = alignments2subtitles(aligned_result["segments"], max_line_length=50)
-				save_subtitles_to_srt(subtitles, save_dir, save_name)
-		if g_params["release_memory"]:
-			release_align()
-		print(MSG["done"])
-		
-		return joined_text, format_alignments(aligned_result), f"{round(time_transcribe, 3)}s", f"{round(time_align, 3)}s"
-	finally:
-		# Clean up temp directory
+	notes = []
+	while True:
 		try:
-			import shutil
-			if os.path.exists(temp_dir):
-				shutil.rmtree(temp_dir)
+			r = _transcribe_one(media, model, language, hint, device, compute, batch_size, chunk_size, beam_size, step)
+			r["notes"] = notes + r["notes"]
+			return r
 		except Exception as e:
-			print(f"Warning: Could not clean up temp directory: {e}")
+			if "out of memory" not in str(e).lower():
+				raise
+			release_models()
+			if device == "cuda" and batch_size > 1:
+				batch_size = max(1, batch_size // 2)
+				notes.append(f"GPU memory was short, used batch size {batch_size}")
+			elif device == "cuda":
+				device = "cpu"
+				notes.append("GPU memory was short, ran on the CPU")
+			else:
+				raise
 
 
-# Prepare interface data
-whisperx_models = ["large-v3", "large-v2", "large-v1", "medium", "small", "base", "tiny", "medium.en", "small.en", "base.en", "tiny.en"]
-custom_models = ([PARAKEET] if HAS_NEMO else []) + [m for m in list_models() if m != PARAKEET]
-whisperx_langs = ["auto", "en", "es", "fr", "de", "it", "ja", "zh", "nl", "uk", "pt"]
-custom_langs = ["auto"] + list(LANG_CODES.keys())
-
-# Read config
-gpu_support, error = read_config_value("gpu_support")
-if gpu_support in ("cuda", "rocm"):
-	device = "gpu"
-	device_interactive = True
-	device_message = ""
-else:
-	device = "cpu"
-	device_interactive = False
-	if gpu_support is None:
-		device_message = MSG["select_cpu"]
-	else:
-		device_message = MSG["gpu_disabled"]
-
-def apply_config(lang: str):
-	prev_lang, error = read_config_value("language")
-	prev_lang = prev_lang if not error else LANG
-	write_config_value("language", lang)
-	if lang != prev_lang:
-		gr.Info(MSG["settings_updated"])
-
-def _editor_link(pid: str) -> str:
-	"""Link that opens an editor project in a new browser tab."""
-	return f'<a href="/editor?p={pid}" target="_blank" rel="noopener" style="font-size:1.1em">Open the subtitle editor ↗</a>'
-
-def review_last() -> str:
+def transcribe(media_files, media_path, model, language, hint, formats, device, compute, batch_size, chunk_size,
+			   beam_size, keep_loaded, save_root, split_lines=True, progress=gr.Progress()):
 	"""
-	Open the last transcription (with its word timestamps) in the subtitle editor.
-	"""
-	if not g_last or not g_last.get("media"):
-		return "Transcribe an uploaded file first."
-	return _editor_link(editor_api.create_project(g_last["media"], g_last["segments"], g_last["language"], copy_media=True))
+	Transcribe one or many files with any model: align words, save the chosen formats and create an editor
+	project per file. A failing file is reported and the others still run.
 
-def open_in_editor(media_file: Optional[str], media_path: str, subs_file: Optional[str]) -> str:
+	Returns:
+		tuple: transcript text, timestamps text, results HTML (with editor links), saved files.
 	"""
-	Create an editor project from a media file (uploaded or by local path) and optional subtitles.
-	"""
+	items = _media_list(media_files, media_path)
+	model = (model or HW["model"]).strip()
+	device = "cuda" if device == "gpu" and torch.cuda.is_available() else "cpu"
+	for key, value in (("last_model", model), ("last_language", language), ("last_formats", formats)):
+		write_config_value(key, value)  # remembered for next time
+	save_dir = Path(create_save_folder(save_root.strip() or "outputs"))
+	n = len(items)
+	texts, stamps, files, rows = [], [], [], []
+	for idx, (media, uploaded) in enumerate(items):
+		name = Path(media).name
+		prefix = f"{idx + 1}/{n} {name}: " if n > 1 else ""
+		step = lambda f, d, i=idx: progress((i + f) / n, desc=prefix + d)  # noqa: E731
+		try:
+			r = _with_memory_fallback(media, model, language, (hint or "").strip(), device, compute, int(batch_size),
+									  int(chunk_size), int(beam_size), step)
+		except Exception as e:  # noqa: BLE001 - one bad file must not stop a batch
+			print(f"Failed to transcribe {media}: {e!r}", flush=True)
+			reason = _short_error(e)
+			if n == 1:
+				raise gr.Error(f"Could not transcribe {name}: {reason}") from e
+			rows.append(f'<li class="co-fail"><b>{html.escape(name)}</b> failed: {html.escape(reason)}</li>')
+			continue
+		step(0.92, "Saving")
+		segments = editor_api._clean_segments(r["segments"])
+		if split_lines:
+			segments = editor_api.resegment(segments)
+		project = {"language": r["align_lang"], "segments": segments}
+		stem = Path(media).stem if n == 1 or not any(Path(m).stem == Path(media).stem for m, _ in items[:idx]) \
+			else f"{Path(media).stem}_{idx + 1}"
+		for fmt in formats or []:
+			path = save_dir / f"{stem}.{fmt.lower()}"
+			path.write_text(editor_api.export(project, fmt.lower()), encoding="utf-8")
+			files.append(str(path))
+		pid = editor_api.create_project(media, segments, r["align_lang"], copy_media=uploaded)
+		text = " ".join(s["text"].strip() for s in segments)
+		texts.append(f"── {name} ──\n{text}" if n > 1 else text)
+		stamps.append(f"── {name} ──\n{format_alignments(project)}" if n > 1 else format_alignments(project))
+		speed = r["duration"] / max(r["time_asr"], 1e-6)
+		stats = (f'<span><b>{html.escape(CODE_TO_NAME.get(r["lang"], r["lang"]).title())}</b></span>'
+				 f'<span><b>{_clock(r["duration"])}</b> of audio</span><span><b>{len(segments)}</b> lines</span>'
+				 f'<span><b>{r["time_asr"]:.1f} s</b> · {speed:.0f}× real time</span>'
+				 f'<span><b>{r["time_align"]:.1f} s</b> to align</span>')
+		notes = "".join(f'<span class="co-note">{html.escape(x)}</span>' for x in r["notes"])
+		rows.append(f'<li><div class="co-file"><b>{html.escape(name)}</b>{_editor_button(pid, small=n > 1)}</div>'
+					f'<div class="co-stats">{stats}{notes}</div></li>')
+	if not keep_loaded:
+		release_models()
+	done = sum(1 for r in rows if 'class="co-fail"' not in r)
+	head = f'<p class="co-sum">{done} of {n} files transcribed · saved in <code>{html.escape(str(save_dir))}</code></p>' if n > 1 else ""
+	return "\n\n".join(texts), "\n\n".join(stamps), head + f'<ul class="co-results">{"".join(rows)}</ul>', files
+
+
+def _editor_button(pid: str, small: bool = False) -> str:
+	return (f'<a class="co-open{" co-small" if small else ""}" href="/editor?p={pid}" target="_blank" rel="noopener">'
+			f'{"Open in editor" if small else "Open in the subtitle editor"} <span aria-hidden="true">↗</span></a>')
+
+
+# ---------- projects ----------
+
+def open_existing(media_file, media_path, subs_file) -> str:
+	"""Create an editor project from a media file (uploaded or by path) and optional subtitles."""
 	media = media_file or (media_path or "").strip().strip('"')
 	if not media:
-		return "Choose a video/audio file or enter its path."
+		raise gr.Error("Choose a video or audio file, or enter its path.")
 	if not media_file and not editor_api.ALLOW_LOCAL_PATHS:
-		return "Opening files by path is disabled while the app is shared (--share)."
+		raise gr.Error("Opening files by path is turned off while the app is shared.")
 	if not os.path.isfile(media):
-		return f"File not found: {html.escape(media)}"
+		raise gr.Error(f"File not found: {media}")
 	segments, language = editor_api.import_subtitles(subs_file) if subs_file else ([], None)
-	return _editor_link(editor_api.create_project(media, segments, language, copy_media=bool(media_file)))
+	return _editor_button(editor_api.create_project(media, segments, language, copy_media=bool(media_file)))
+
 
 def projects_html() -> str:
-	"""Links to the most recently edited editor projects."""
-	items = editor_api.list_projects()[:15]
+	"""Recent editor projects as cards."""
+	items = editor_api.list_projects()[:24]
 	if not items:
-		return ""
-	return "<b>Recent projects</b><ul>" + "".join(
-		f'<li><a href="/editor?p={p["id"]}" target="_blank" rel="noopener">{html.escape(p["name"])}</a> – '
-		f'{p["lines"]} lines, edited {time.strftime("%Y-%m-%d %H:%M", time.localtime(p["updated"]))}</li>'
-		for p in items) + "</ul>"
+		return '<p class="co-empty">Projects you transcribe or open appear here.</p>'
+	cards = "".join(
+		f'<a class="co-card" href="/editor?p={p["id"]}" target="_blank" rel="noopener">'
+		f'<span class="co-card-title">{html.escape(p["name"])}</span>'
+		f'<span class="co-card-meta">{_clock(p.get("duration") or 0)} · {p["lines"]} lines · '
+		f'{html.escape(str(p.get("language", "")).upper())}</span>'
+		f'<span class="co-card-meta">Edited {time.strftime("%d %b %Y, %H:%M", time.localtime(p["updated"]))}</span></a>'
+		for p in items)
+	return f'<div class="co-grid">{cards}</div>'
 
-# Gradio interface
-with gr.Blocks(title="Caption Obvious") as demo:
-	gr.Markdown(f"""# Caption Obvious
-{MSG["gui_description"]}""")
-	with gr.Tab("Faster Whisper"):
-		with gr.Row():
-			with gr.Column():
-				model_select = gr.Dropdown(whisperx_models, value="base", label=MSG["model_select_label"], info=MSG["change_whisper_reload"])
-				with gr.Group():
-					file_upload = gr.File(
-						label="Upload Audio/Video File",
-						file_types=[".mp3", ".wav", ".m4a", ".mp4", ".avi", ".mov", ".mkv", ".webm"],
-						type="filepath"
-					)
-					audio_record = gr.Audio(sources=["microphone"], type="numpy", label=MSG["audio_record_label"], visible=False)
-					save_audio = gr.Checkbox(value=False, label="Save extracted audio", info="Save the audio/extracted audio to the output directory")
+
+def apply_interface_language(lang: str) -> None:
+	write_config_value("language", lang)
+	gr.Info("Saved. Restart the app to switch the interface language.")
+
+
+def restore_settings():
+	"""Last used model, language and formats, plus the glossary as Whisper hint words."""
+	model = read_config_value("last_model")[0] or HW["model"]
+	language = read_config_value("last_language")[0] or "auto"
+	formats = read_config_value("last_formats")[0] or ["SRT", "TXT"]
+	return model, language, formats, editor_api.glossary_hint()
+
+
+# ---------- interface ----------
+
+THEME = gr.themes.Soft(
+	primary_hue="orange", secondary_hue="amber", neutral_hue="slate", radius_size="lg",
+	font=["Inter", "ui-sans-serif", "system-ui", "-apple-system", "Segoe UI", "sans-serif"],
+	font_mono=["ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"],
+).set(
+	# quiet labels: plain text instead of the theme's filled pills
+	block_label_background_fill="transparent", block_label_background_fill_dark="transparent",
+	block_label_text_color="*neutral_500", block_label_text_color_dark="*neutral_400",
+	block_title_background_fill="transparent", block_title_background_fill_dark="transparent",
+	block_title_text_color="*neutral_700", block_title_text_color_dark="*neutral_200",
+	block_title_padding="0", block_label_padding="0", block_title_text_weight="600",
+)
+CSS = """
+.gradio-container { max-width: 1180px !important; margin: auto; }
+footer { display: none !important; }
+.co-header { display: flex; align-items: center; gap: 14px; padding: 6px 2px 2px; }
+.co-header h1 { font-size: 24px; margin: 0; letter-spacing: -0.02em; }
+.co-header h1 span { color: var(--color-accent); }
+.co-header p { margin: 2px 0 0; color: var(--body-text-color-subdued); font-size: 14px; }
+.co-hw { margin-left: auto; font-size: 12px; padding: 4px 10px; border-radius: 999px;
+	border: 1px solid var(--border-color-primary); color: var(--body-text-color-subdued); white-space: nowrap; }
+.co-stats { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--body-text-color-subdued); }
+.co-stats b { color: var(--body-text-color); font-variant-numeric: tabular-nums; }
+.co-open { display: inline-flex; align-items: center; gap: 6px; padding: 10px 18px; border-radius: 12px;
+	background: var(--button-primary-background-fill); color: var(--button-primary-text-color) !important;
+	font-weight: 600; text-decoration: none !important; }
+.co-open:hover { background: var(--button-primary-background-fill-hover); }
+.co-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.co-card { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; border-radius: 14px;
+	border: 1px solid var(--border-color-primary); background: var(--block-background-fill);
+	text-decoration: none !important; color: var(--body-text-color) !important; transition: border-color .15s, transform .15s; }
+.co-card:hover { border-color: var(--color-accent); transform: translateY(-1px); }
+.co-card-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.co-card-meta { font-size: 12px; color: var(--body-text-color-subdued); font-variant-numeric: tabular-nums; }
+.co-empty { color: var(--body-text-color-subdued); }
+.co-results { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+.co-results li { padding: 12px 14px; border-radius: 14px; border: 1px solid var(--border-color-primary); background: var(--block-background-fill); }
+.co-results li.co-fail { border-color: #ef4444; }
+.co-file { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+.co-open.co-small { padding: 5px 12px; font-size: 13px; border-radius: 9px; }
+.co-note { color: #eab308; } .co-sum { margin: 0 0 8px; color: var(--body-text-color-subdued); }
+#co-go { font-size: 16px; min-height: 48px; }
+"""
+HEADER = f"""<div class="co-header">
+<svg width="38" height="38" viewBox="0 0 48 48" aria-hidden="true"><path d="M8 6h32a6 6 0 0 1 6 6v18a6 6 0 0 1-6 6H20l-8 8v-8H8a6 6 0 0 1-6-6V12a6 6 0 0 1 6-6z" fill="#f97316"/>
+<rect x="9" y="15" width="28" height="4" rx="2" fill="#111418"/><rect x="9" y="23" width="17" height="4" rx="2" fill="#111418"/><rect x="29" y="23" width="9" height="4" rx="2" fill="#fde047"/></svg>
+<div><h1>Caption <span>Obvious</span></h1><p>It says what everyone said. Then you fix it.</p></div>
+<span class="co-hw" title="Detected hardware">{html.escape(HW["label"])}</span></div>"""
+
+with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
+	gr.HTML(HEADER)
+	with gr.Tab("Transcribe"):
+		with gr.Row(equal_height=False):
+			with gr.Column(scale=5):
+				media_in = gr.File(label="Audio or video files", file_types=MEDIA_TYPES, type="filepath",
+								   file_count="multiple", height=170)
+				with gr.Accordion("Or use files or a folder on this computer", open=False):
+					path_in = gr.Textbox(show_label=False, placeholder="/path/to/recording.mp4\n/path/to/a/folder", lines=2,
+										 info="One per line; a folder means every audio and video file in it. Avoids uploading large files.")
 				if example_path.exists():
-					gr.Examples(examples=[str(example_path)], inputs=file_upload)
-				with gr.Accordion(label=MSG["advanced_options"], open=False):
-					language_select = gr.Dropdown(whisperx_langs, value = "auto", label=MSG["language_select_label"], info=MSG["language_select_info"]+MSG["change_align_reload"])
-					hint_box = gr.Textbox(label="Hint words", info="Names and terms Whisper should expect, comma-separated. Prefilled from the subtitle editor's glossary.", lines=1)
-					device_select = gr.Radio(["gpu", "cpu"], value = device, label=MSG["device_select_label"], info=device_message+MSG["change_both_reload"], interactive=device_interactive)
-					with gr.Group():
-						with gr.Row():
-							save_transcription = gr.Checkbox(value=True, label=MSG["save_transcription_label"])
-							save_alignments = gr.Checkbox(value=True, label=MSG["save_align_label"])
-						save_root = gr.Textbox(label=MSG["save_root_label"], placeholder="outputs", lines=1)
-						save_in_subfolder = gr.Checkbox(value=True, label=MSG["save_subfolder_label"], info=MSG["save_subfolder_info"])
-						preserve_name = gr.Checkbox(value=False, label=MSG["preserve_name_label"], info=MSG["preserve_name_info"])
-						alignments_format = gr.Radio(["JSON", "SRT"], value="JSON", label=MSG["align_format_label"], interactive=True)
-					gr.Markdown(f"""### {MSG["optimizations"]}""")
-					compute_type_select = gr.Radio(["int8", "float16", "float32"], value = "int8", label=MSG["compute_type_label"], info=MSG["compute_type_info"]+MSG["change_whisper_reload"])
-					batch_size_slider = gr.Slider(1, 128, value = 1, step=1, label=MSG["batch_size_label"], info=MSG["batch_size_info"])
-					chunk_size_slider = gr.Slider(1, 80, value = 20, step=1, label=MSG["chunk_size_label"], info=MSG["chunk_size_info"])
-					beam_size_slider = gr.Slider(1, 100, value = 5, step=1, label=MSG["beam_size_label"], info=MSG["beam_size_info"]+MSG["change_whisper_reload"])
-					release_memory_checkbox = gr.Checkbox(label=MSG["release_memory_label"], value=True, info=MSG["release_memory_info"])
-				submit_button = gr.Button(value=MSG["submit_button"])
-			with gr.Column():
-				transcription_output = gr.Textbox(label=MSG["transcription_textbox"], lines=15)
-				alignments_output = gr.Textbox(label=MSG["align_textbox"], lines=15)
-				with gr.Row():
-					time_transcribe = gr.Textbox(label=MSG["time_transcribe_label"], info=MSG["time_transcribe_info"], lines=1)
-					time_align = gr.Textbox(label=MSG["time_align_label"], lines=1)
-				release_memory_button = gr.Button(value=MSG["release_memory_button"])
-				review_button = gr.Button(value="Review in editor")
-				review_link = gr.HTML()
+					gr.Examples(examples=[str(example_path)], inputs=media_in, label="Example")
+				model_in = gr.Dropdown(model_choices(), value=HW["model"], label="Model", allow_custom_value=True,
+									   info="Or type any Hugging Face Whisper model, like openai/whisper-small")
+				lang_in = gr.Dropdown(LANGUAGE_CHOICES, value="auto", label="Language")
+				with gr.Accordion("Advanced", open=False):
+					hint_in = gr.Textbox(label="Hint words", lines=1,
+										 info="Names and terms to expect (Whisper only). Filled from the editor's glossary.")
+					formats_in = gr.CheckboxGroup(["SRT", "VTT", "TXT", "JSON"], value=["SRT", "TXT"], label="Save as")
+					split_in = gr.Checkbox(value=True, label="Subtitle-sized lines",
+										   info="Split long sentences into lines of at most 2 × 42 characters and 7 s")
+					save_root_in = gr.Textbox(label="Output folder", value="outputs", lines=1)
+					with gr.Row():
+						device_in = gr.Radio(["gpu", "cpu"], value=HW["device"], label="Device",
+											 interactive=torch.cuda.is_available())
+						compute_in = gr.Dropdown(["auto", "float16", "int8", "int8_float16", "float32"], value="auto",
+												 label="Precision", info="auto: float16 on GPU, int8 on CPU")
+					with gr.Row():
+						batch_in = gr.Slider(1, 64, value=HW["batch"], step=1, label="Batch size",
+											 info="Set for your hardware; lower it if you run out of memory")
+						chunk_in = gr.Slider(5, 30, value=20, step=1, label="Max line length (s)")
+					with gr.Row():
+						beam_in = gr.Slider(1, 10, value=5, step=1, label="Beam size")
+						keep_in = gr.Checkbox(value=HW["keep_loaded"], label="Keep models loaded",
+											  info="Faster repeated runs, uses more memory")
+				go = gr.Button("Transcribe", variant="primary", elem_id="co-go")
+			with gr.Column(scale=7):
+				summary_out = gr.HTML()
+				text_out = gr.Textbox(label="Transcript", lines=14, max_lines=30, show_copy_button=True)
+				with gr.Accordion("Timestamps", open=False):
+					stamps_out = gr.Textbox(show_label=False, lines=14, max_lines=40, show_copy_button=True)
+				files_out = gr.File(label="Saved files", file_count="multiple", interactive=False)
 
-	with gr.Tab("Custom model"):
-		with gr.Row():
-			with gr.Column():
-				with gr.Group():
-					model_select2 = gr.Dropdown(custom_models, value=None, label=MSG["model_select2_label"], allow_custom_value=True, info=MSG["change_whisper_reload"])
-				with gr.Group():
-					file_upload2 = gr.File(
-						label="Upload Audio/Video File",
-						file_types=[".mp3", ".wav", ".m4a", ".mp4", ".avi", ".mov", ".mkv", ".webm"],
-						type="filepath"
-					)
-					audio_record2 = gr.Audio(sources=["microphone"], type="numpy", label=MSG["audio_record_label"], visible=False)
-					save_audio2 = gr.Checkbox(value=False, label="Save extracted audio", info="Save the audio/extracted audio to the output directory")
-				if example_path.exists():
-					gr.Examples(examples=[str(example_path)], inputs=file_upload2)
-				with gr.Accordion(label=MSG["advanced_options"], open=False):
-					language_select2 = gr.Dropdown(custom_langs, value = "auto", label="Language", info=MSG["language_select_info"]+MSG["change_align_reload"])
-					device_select2 = gr.Radio(["gpu", "cpu"], value = device, label=MSG["device_select_label"], info=device_message+MSG["change_both_reload"], interactive=device_interactive)
-					with gr.Group():
-						with gr.Row():
-							save_transcription2 = gr.Checkbox(value=True, label=MSG["save_transcription_label"])
-							save_alignments2 = gr.Checkbox(value=True, label=MSG["save_align_label"])
-						save_root2 = gr.Textbox(label=MSG["save_root_label"], placeholder="outputs", lines=1)
-						save_in_subfolder2 = gr.Checkbox(value=True, label=MSG["save_subfolder_label"], info=MSG["save_subfolder_info"])
-						preserve_name2 = gr.Checkbox(value=False, label=MSG["preserve_name_label"], info=MSG["preserve_name_info"])
-						alignments_format2 = gr.Radio(["JSON", "SRT"], value="JSON", label=MSG["align_format_label"], interactive=True)
-					gr.Markdown(f"""### {MSG["optimizations"]}""")
-					compute_type_select2 = gr.Radio(["float16", "float32"], value = "float16", label=MSG["compute_type_label"], info=MSG["compute_type_info"]+MSG["change_whisper_reload"])
-					batch_size_slider2 = gr.Slider(1, 128, value = 1, step=1, label=MSG["batch_size_label"], info=MSG["batch_size_info"])
-					chunk_size_slider2 = gr.Slider(1, 80, value = 20, step=1, label=MSG["chunk_size_label"], info=MSG["chunk_size_info"])
-					beam_size_slider2 = gr.Slider(1, 100, value = 5, step=1, label=MSG["beam_size_label"], info=MSG["beam_size_info"]+MSG["change_whisper_reload"])
-					release_memory_checkbox2 = gr.Checkbox(label=MSG["release_memory_label"], value=True, info=MSG["release_memory_info"])
-				submit_button2 = gr.Button(value=MSG["submit_button"])
-			with gr.Column():
-				transcription_output2 = gr.Textbox(label=MSG["transcription_textbox"], lines=15)
-				alignments_output2 = gr.Textbox(label=MSG["align_textbox"], lines=15)
-				with gr.Row():
-					time_transcribe2 = gr.Textbox(label=MSG["time_transcribe_label"], info=MSG["time_transcribe_info"], lines=1)
-					time_align2 = gr.Textbox(label=MSG["time_align_label"], lines=1)
-				release_memory_button2 = gr.Button(value=MSG["release_memory_button"])
-				review_button2 = gr.Button(value="Review in editor")
-				review_link2 = gr.HTML()
-
-	with gr.Tab("Subtitle editor"):
-		gr.Markdown("Review and correct subtitles while the video plays. After transcribing, use **Review in editor** "
-					"in the transcription tab, or open any video/audio with an existing subtitle file here.")
-		with gr.Row():
-			editor_media = gr.File(label="Video or audio", file_types=[".mp3", ".wav", ".m4a", ".flac", ".ogg", ".mp4", ".avi", ".mov", ".mkv", ".webm"], type="filepath")
-			with gr.Column():
-				editor_path = gr.Textbox(label="...or its path on this computer", info="Avoids uploading large videos again", lines=1)
-				editor_subs = gr.File(label="Subtitles (.srt, .vtt, or timestamps .json from this app)", file_types=[".srt", ".vtt", ".json"], type="filepath")
-		editor_open = gr.Button(value="Open in editor")
-		editor_link = gr.HTML()
-		editor_projects = gr.HTML()
+	with gr.Tab("Projects"):
+		with gr.Accordion("Open a video with existing subtitles", open=False):
+			with gr.Row():
+				ex_media = gr.File(label="Video or audio", file_types=MEDIA_TYPES, type="filepath", height=130)
+				with gr.Column():
+					ex_path = gr.Textbox(label="Or its path on this computer", lines=1)
+					ex_subs = gr.File(label="Subtitles (.srt, .vtt or .json)", file_types=[".srt", ".vtt", ".json"],
+									  type="filepath", height=90)
+			ex_go = gr.Button("Open in editor", variant="primary")
+			ex_link = gr.HTML()
+		projects_out = gr.HTML()
+		refresh = gr.Button("Refresh", size="sm")
 
 	with gr.Tab("Settings"):
-		lang_select = gr.Dropdown(LANG_DICT.keys(), value=LANG, label=MSG["lang_select_label"], allow_custom_value=True, info=MSG["lang_select_info"])
-		apply_button = gr.Button(value=MSG["apply_changes"])
-	
-	submit_button.click(transcribe_whisperx,
-						inputs=[model_select, file_upload, audio_record, device_select, batch_size_slider, compute_type_select, language_select, chunk_size_slider, beam_size_slider, release_memory_checkbox, save_root, save_audio, save_transcription, save_alignments, save_in_subfolder, preserve_name, alignments_format, hint_box],
-						outputs=[transcription_output, alignments_output, time_transcribe, time_align])
-	
-	submit_button2.click(transcribe_custom,
-						inputs=[model_select2, file_upload2, audio_record2, device_select2, batch_size_slider2, compute_type_select2, language_select2, chunk_size_slider2, beam_size_slider2, release_memory_checkbox2, save_root2, save_audio2, save_transcription2, save_alignments2, save_in_subfolder2, preserve_name2, alignments_format2],
-						outputs=[transcription_output2, alignments_output2, time_transcribe2, time_align2])
-	
-	release_memory_button.click(release_memory_models)
-	release_memory_button2.click(release_memory_models)
-	review_button.click(review_last, outputs=review_link)
-	review_button2.click(review_last, outputs=review_link2)
-	editor_open.click(open_in_editor, inputs=[editor_media, editor_path, editor_subs], outputs=editor_link).then(projects_html, outputs=editor_projects)
-	demo.load(projects_html, outputs=editor_projects)
-	demo.load(editor_api.glossary_hint, outputs=hint_box)
+		gr.Markdown(f"**Hardware:** {HW['label']}  \n**Models folder:** `{MODELS_DIR}`")
+		ui_lang = gr.Dropdown(list(LANG_DICT.keys()), value=LANG, label=MSG["lang_select_label"],
+							  info="Language of the original interface messages")
+		ui_apply = gr.Button(MSG["apply_changes"])
+		free = gr.Button("Free memory (unload all models)")
+		free_out = gr.Markdown()
 
-	apply_button.click(apply_config, inputs=[lang_select])
+	go.click(transcribe, inputs=[media_in, path_in, model_in, lang_in, hint_in, formats_in, device_in, compute_in,
+								 batch_in, chunk_in, beam_in, keep_in, save_root_in, split_in],
+			 outputs=[text_out, stamps_out, summary_out, files_out]).then(projects_html, outputs=projects_out)
+	ex_go.click(open_existing, inputs=[ex_media, ex_path, ex_subs], outputs=ex_link).then(projects_html, outputs=projects_out)
+	refresh.click(projects_html, outputs=projects_out)
+	ui_apply.click(apply_interface_language, inputs=ui_lang)
+	free.click(release_models, outputs=free_out)
+	demo.load(restore_settings, outputs=[model_in, lang_in, formats_in, hint_in])
+	demo.load(projects_html, outputs=projects_out)
 
 
 def main() -> None:
 	"""
 	Start the web interface (and the subtitle editor at /editor).
 	"""
-	# Parse arguments
 	parser = argparse.ArgumentParser(description=MSG["argparse_description"])
 	parser.add_argument("--autolaunch", action="store_true", default=False, help=MSG["autloaunch_help"])
 	parser.add_argument("--share", action="store_true", default=False, help=MSG["share_help"])
@@ -524,17 +508,10 @@ def main() -> None:
 	if wanted:
 		threading.Thread(target=download_models, args=(wanted,), daemon=True, name="model-download").start()
 
-	# Launch the interface
 	print(MSG["creating_interface"])
-	# When running in Docker, we need to bind to 0.0.0.0
-	is_docker = os.path.exists('/.dockerenv')
 	editor_api.ALLOW_LOCAL_PATHS = not args.share  # never let a shared link read arbitrary files by path
-	demo.launch(
-		inbrowser=args.autolaunch,
-		share=args.share,
-		server_name='0.0.0.0' if is_docker else None,
-		prevent_thread_lock=True
-	)
+	demo.launch(inbrowser=args.autolaunch, share=args.share,
+				server_name="0.0.0.0" if os.path.exists("/.dockerenv") else None, prevent_thread_lock=True)
 	editor_api.attach(demo.app)  # the subtitle editor page lives at /editor
 	demo.block_thread()
 
