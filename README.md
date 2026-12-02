@@ -89,8 +89,8 @@ $env:HF_TOKEN = "hf_your_token"; pixi run start
 
 - **macOS**: faster-whisper has no Apple GPU (Metal) support, so
   transcription runs on the CPU, where smaller models (`small`, `base`)
-  with `int8` are much faster than `large-v3`. On a Mac, *Option* replaces *Alt* and *Cmd* replaces
-  *Ctrl* in the editor shortcuts.
+  with `int8` are much faster than `large-v3`. On a Mac, *Option*
+  replaces *Alt* and *Cmd* replaces *Ctrl* in the editor shortcuts.
 - **Windows**: NVIDIA NeMo, which Parakeet needs, does not support
   native Windows, so Parakeet is hidden there. Everything else works.
   To use Parakeet, run the app in WSL (Ubuntu) and follow the Linux
@@ -129,20 +129,49 @@ repository root.
 
 ## Using it
 
-1. **Transcribe** in the *Faster Whisper* tab (Whisper models via
-   WhisperX) or the *Custom model* tab (Hugging Face Whisper models, or
-   `nvidia/parakeet-tdt-0.6b-v3`). Pick a file, optionally a language
-   under *Advanced options*, and click *Start Transcription*.
-2. Click **Review in editor** to open the result in the subtitle editor.
-3. Or open the **Subtitle editor** tab to edit any video or audio file
-   with an existing `.srt`, `.vtt` or `timestamps.json`. Large videos can
-   be opened by their path on disk instead of being uploaded.
+1. In **Transcribe**, drop one or more audio or video files, or open
+   *Or use files or a folder on this computer* and enter paths (one per
+   line; a folder means every audio and video file in it).
+2. Pick a **model** from the one menu: Whisper sizes, Parakeet v3, models
+   you have used before, or any Hugging Face Whisper id typed in. The
+   default is chosen for your hardware (large-v3 turbo on a GPU with
+   6 GB or more, `small` on smaller GPUs, `base` on a CPU).
+3. Leave **language** on *Detect automatically* or pick one, then click
+   *Transcribe*.
 
-In the editor, press `?` for the keyboard shortcuts. The main ones:
+Each file gets its own result card with an *Open in editor* button, and
+its files are saved in `outputs/<date>/<n>/`. In a batch, a file that
+fails is reported and the others still run. The app remembers your last
+model, language and output formats.
+
+Things it does for you:
+
+- Parakeet has no language detection of its own, so the app detects the
+  language with Whisper tiny first and warns about languages Parakeet
+  was not trained on.
+- Long sentences are split into subtitle-sized lines (two lines of 42
+  characters, at most 7 s), using the word timings, and each line stays
+  on screen into the following pause. Turn this off under *Advanced*.
+- If the GPU runs out of memory, the app frees its models and retries
+  with a smaller batch, then on the CPU, and says so on the result card.
+- Everything runs on a CPU too; the settings switch to CPU-friendly
+  precision automatically.
+
+The **Projects** tab lists your recent editor projects and opens any
+video with an existing `.srt`, `.vtt` or `.json` file.
+
+### Subtitle editor
+
+The transcript reads like a document: uncertain words are highlighted,
+the spoken word is underlined during playback, and a dot in the margin
+marks lines with issues (reading speed, length, overlaps). Click a word
+to jump there and edit. Press `Ctrl`+`K` (`⌘`+`K` on a Mac) to search
+every action, or `?` for the shortcuts. The main ones:
 
 | Keys                  | Action                                    |
 | --------------------- | ----------------------------------------- |
 | `Ctrl`+`Space`        | Play / pause                              |
+| `Enter`               | Edit the selected line                    |
 | `Alt`+`I` / `Alt`+`O` | Set line start / end to the playhead      |
 | `Alt`+`←` / `→`       | Move start by 0.1 s (`Shift` for the end) |
 | `Ctrl`+`Enter`        | Split the line at the cursor              |
@@ -155,8 +184,8 @@ In the editor, press `?` for the keyboard shortcuts. The main ones:
 - **Input**: audio (`.mp3`, `.wav`, `.m4a`, `.flac`, ...) or video
   (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, ...). Formats the browser
   cannot play get a preview copy automatically in the editor.
-- **Transcription output** (in `outputs/<date>/<n>/`):
-  `transcription.txt` and `timestamps.json` or `timestamps.srt`.
+- **Transcription output** (in `outputs/<date>/<n>/`): one file per
+  chosen format (SRT, VTT, TXT, JSON) named after the input.
 - **Editor projects** are saved in `outputs/editor/<id>/` and keep
   word-level timestamps. Uploaded files are copied into the project;
   files opened by path are used where they are. Projects export to SRT,
@@ -167,9 +196,10 @@ In the editor, press `?` for the keyboard shortcuts. The main ones:
 All code is in `src/caption_obvious/`:
 
 - `app.py` builds the Gradio interface and runs the transcription:
-  voice activity detection, transcription (WhisperX, a Hugging Face
-  Whisper model or Parakeet via NeMo), then word alignment with a
-  wav2vec2 model per language.
+  hardware detection and defaults, voice activity detection,
+  transcription (WhisperX, a Hugging Face Whisper model or Parakeet via
+  NeMo), word alignment with a wav2vec2 model per language, batches and
+  the out-of-memory fallback.
 - `models.py` holds the custom Whisper and Parakeet backends, which
   share the same segment-based pipeline.
 - `editor.py` adds the editor's routes to Gradio's web server: project
@@ -182,5 +212,4 @@ All code is in `src/caption_obvious/`:
 - `config.py` stores settings and loads the interface translations
   (`lang.json`); `utils.py` holds audio loading and subtitle helpers.
 
-Parakeet has no language detection, so choose the language for correct
-alignment. Parakeet itself is licensed CC BY 4.0.
+Parakeet itself is licensed CC BY 4.0.
