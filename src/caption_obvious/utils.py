@@ -4,7 +4,6 @@ import shutil
 import soundfile as sf
 import re
 import os
-import sys
 import json
 import numpy as np
 from datetime import datetime

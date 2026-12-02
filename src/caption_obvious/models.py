@@ -45,7 +45,6 @@ import sys
 import time
 from typing import List, Optional, Collection, Dict, Any, Union
 import numpy as np
-from pathlib import Path
 from .config import MSG, MODELS_DIR
 
 SAMPLE_RATE = 16000
@@ -369,3 +368,45 @@ def download_models(names: List[str]) -> None:
 			print(f"Model ready: {name}", flush=True)
 		except Exception as e:  # noqa: BLE001 - startup downloads are best-effort
 			print(f"WARNING: could not download {name}: {e}", flush=True)
+
+
+def load_align_model(language: str, device: str):
+	"""
+	whisperx.load_align_model into the models folder, with a diagnosis for a known intermittent failure:
+	after NeMo (Parakeet) has run, unpickling the alignment checkpoint can fail with "'tuple' object is
+	not callable". The app avoids it by loading alignment models before Parakeet runs; if it still happens,
+	this logs which pickled global came back broken and raises a readable error.
+	"""
+	try:
+		return whisperx.load_align_model(language_code=language, device=device, model_dir=str(MODELS_DIR / "alignment"))
+	except TypeError as e:
+		if "not callable" not in str(e):
+			raise
+		_diagnose_unpickling()
+		raise RuntimeError("Loading the word-alignment model failed after a Parakeet run (a known intermittent "
+						   "issue). Restart the app and try again; details were written to the console.") from e
+
+
+def _diagnose_unpickling() -> None:
+	"""Print which globals of the alignment checkpoints unpickle to something that is not callable."""
+	import collections
+	import pickle
+	import types
+	import torch
+	print("DIAGNOSIS: pickle.Unpickler =", pickle.Unpickler, "| torch._utils._rebuild_tensor_v2 =",
+		  type(torch._utils._rebuild_tensor_v2), "| collections.OrderedDict =", type(collections.OrderedDict), flush=True)
+
+	class Logging(pickle.Unpickler):
+		def find_class(self, mod, name):
+			r = super().find_class(mod, name)
+			if not callable(r):
+				print(f"DIAGNOSIS: {mod}.{name} unpickled to {type(r).__name__}: {str(r)[:200]}", flush=True)
+			return r
+	module = types.ModuleType("diag_pickle")
+	module.__dict__.update(pickle.__dict__)
+	module.Unpickler = Logging
+	for path in (MODELS_DIR / "alignment").glob("*.pth"):
+		try:
+			torch.load(path, map_location="cpu", weights_only=False, pickle_module=module)
+		except Exception as e:  # noqa: BLE001 - diagnosis only
+			print(f"DIAGNOSIS: {path.name}: {e!r}", flush=True)
