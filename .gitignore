@@ -1,0 +1,19 @@
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# app data (created in the folder the app starts from)
+/models/
+/outputs/
+/temp/
+/configs/config.json
+/configs/
+/examples/
+
+# local tooling
+/.claude/
+/.ignore
+__pycache__/
