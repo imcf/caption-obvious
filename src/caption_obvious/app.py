@@ -535,7 +535,7 @@ def main() -> None:
 		server_name='0.0.0.0' if is_docker else None,
 		prevent_thread_lock=True
 	)
-	editor_api.attach(demo.app, ALIGN_LANGS)  # the subtitle editor page lives at /editor
+	editor_api.attach(demo.app)  # the subtitle editor page lives at /editor
 	demo.block_thread()
 
 

@@ -3,7 +3,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from caption_obvious.editor import _clean_segments, _time, export, import_subtitles
+from caption_obvious.editor import _clean_segments, _time, export, import_subtitles, resegment
 
 project = {"language": "es", "segments": _clean_segments([
 	{"start": 1, "end": 2.5, "text": "Hola qué tal", "speaker": "SPEAKER_00",
@@ -25,4 +25,16 @@ long = {"language": "en", "segments": [{"start": 0, "end": 9, "text": "word " * 
 assert all(len(line) <= 42 for line in export(long, "srt").splitlines()), "export must wrap at max_len"
 json.loads(export(project, "json"))
 assert "00:00:10,898 --> 00:00:59,999" in export({"segments": [{"start": 10.898, "end": 59.9994, "text": "x", "words": []}]}, "srt")
+
+# resegment: long lines become subtitle-sized pieces without losing or reordering words
+words = [{"word": w, "start": i * 0.5, "end": i * 0.5 + 0.4, "score": 0.9}
+		 for i, w in enumerate(("Esto es una frase larga, con muchas palabras que no caben en una sola linea. "
+								"Y aqui empieza otra frase que tambien es bastante larga para un subtitulo.").split())]
+long_seg = {"start": 0.0, "end": words[-1]["end"], "text": " ".join(w["word"] for w in words), "words": words, "speaker": "A"}
+pieces = resegment([long_seg, {"start": 50, "end": 51, "text": "short", "words": []}])
+assert [w for p in pieces[:-1] for w in p["words"]] == words, "words lost or reordered"
+assert all(len(p["text"]) <= 84 and p["end"] - p["start"] <= 7 and p["speaker"] == "A" for p in pieces[:-1]), pieces
+assert pieces[-1]["text"] == "short" and len(pieces) > 2
+assert all(b["start"] - a["end"] >= 0.079 for a, b in zip(pieces, pieces[1:])), "extended ends must leave a 2-frame gap"
+
 print("ok")

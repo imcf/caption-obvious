@@ -23,7 +23,7 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 
 from .config import MODELS_DIR
-from .models import HAS_NEMO
+from .models import HAS_NEMO, load_align_model
 from .utils import alignments2subtitles, float_to_time_str, srt_to_rows
 
 PROJECTS = Path("outputs") / "editor"
@@ -31,7 +31,9 @@ GLOSSARY = Path("configs") / "glossary.json"
 PAGE = Path(__file__).resolve().parent / "static" / "editor.html"
 PEAKS_PER_SEC = 50
 SAMPLE_RATE = 16000
-ALIGN_LANGS: list[str] = ["en"]  # set by attach()
+# languages with a default word-alignment model in whisperx
+ALIGN_LANGS = ["en", "fr", "de", "es", "it", "ja", "zh", "nl", "uk", "pt", "ar", "cs", "ru", "pl", "hu", "fi", "fa",
+			   "el", "tr", "da", "he", "vi", "ko", "ur", "te", "hi", "ca", "ml", "no", "nn"]
 ALLOW_LOCAL_PATHS = True  # main.py turns this off for --share
 PLAYABLE_EXT = {".mp4", ".m4v", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".ogg", ".oga", ".flac", ".opus"}
 PLAYABLE_VCODECS = {"h264", "vp8", "vp9", "av1"}
@@ -174,10 +176,59 @@ def list_projects() -> list[dict]:
 	for f in PROJECTS.glob("*/project.json"):
 		try:
 			p = json.loads(f.read_text(encoding="utf-8"))
-			out.append({"id": p["id"], "name": p["name"], "updated": p.get("updated", 0), "lines": len(p["segments"])})
+			out.append({"id": p["id"], "name": p["name"], "updated": p.get("updated", 0), "lines": len(p["segments"]),
+						"duration": p.get("duration", 0), "language": p.get("language", "")})
 		except (OSError, ValueError, KeyError):
 			continue
 	return sorted(out, key=lambda p: -p["updated"])
+
+
+# ---------- subtitle-sized lines ----------
+
+def resegment(segments: list[dict], max_chars: int = 84, max_dur: float = 7.0) -> list[dict]:
+	"""
+	Split long lines into subtitle-sized ones using word timestamps: at most max_chars (two lines of 42)
+	and max_dur seconds each, breaking after sentence punctuation once a line is reasonably long, or after
+	a comma when it is getting full. Lines without word timings are left as they are.
+	"""
+	def piece(base: dict, words: list[dict]) -> dict:
+		starts = [w["start"] for w in words if "start" in w]
+		ends = [w["end"] for w in words if "end" in w]
+		return {**base, "start": starts[0] if starts else base["start"], "end": ends[-1] if ends else base["end"],
+				"text": " ".join(w["word"] for w in words), "words": words}
+
+	out = []
+	for s in segments:
+		words = s.get("words") or []
+		if s.get("stale") or not words or (len(s["text"]) <= max_chars and s["end"] - s["start"] <= max_dur):
+			out.append(s)
+			continue
+		base = {k: v for k, v in s.items() if k not in ("words", "text", "start", "end")}
+		cur: list[dict] = []
+		for w in words:
+			length = len(" ".join(x["word"] for x in cur + [w]))
+			first = next((x["start"] for x in cur if "start" in x), None)
+			too_long = first is not None and "end" in w and w["end"] - first > max_dur
+			if cur and (length > max_chars or too_long):
+				out.append(piece(base, cur))
+				cur = []
+			cur.append(w)
+			text_len = len(" ".join(x["word"] for x in cur))
+			if (w["word"][-1:] in ".?!…" and text_len > max_chars * 0.35) or (w["word"][-1:] in ",;:" and text_len > max_chars * 0.7):
+				out.append(piece(base, cur))
+				cur = []
+		if cur:
+			out.append(piece(base, cur))
+	# keep each subtitle on screen into the following pause (standard practice, eases reading speed):
+	# up to +1 s, never past max_dur and always 2 frames (80 ms) before the next line
+	for cur_seg, nxt in zip(out, out[1:] + [None]):
+		limit = min(cur_seg["start"] + max_dur, cur_seg["end"] + 1.0)
+		if nxt is not None:
+			limit = min(limit, nxt["start"] - 0.08)
+		if limit > cur_seg["end"] or (nxt is not None and 0 < nxt["start"] - cur_seg["end"] < 0.08
+									  and limit > cur_seg["start"] + 0.3):
+			cur_seg["end"] = round(limit, 3)  # also pulls back an end that sits less than 2 frames before the next line
+	return out
 
 
 # ---------- glossary ----------
@@ -198,14 +249,19 @@ def glossary_hint() -> str:
 
 def _align_one(seg: dict, audio: np.ndarray, language: str) -> dict:
 	"""Word timestamps for one segment (whisperx may split it into sentences; merge them back)."""
-	if language not in _cache["align"]:
-		_cache["align"][language] = whisperx.load_align_model(language_code=language, device=DEVICE, model_dir=str(MODELS_DIR / "alignment"))
-	model, meta = _cache["align"][language]
+	model, meta = _align_model(language)
 	if not seg["text"].strip() or seg["end"] <= seg["start"]:
 		return {**seg, "words": [], "stale": False}
 	res = whisperx.align([{"start": seg["start"], "end": seg["end"], "text": seg["text"]}], model, meta, audio, DEVICE)
 	words = [w for s in res["segments"] for w in s.get("words", [])]
 	return {**seg, "words": _clean_segments([{"words": words}])[0]["words"], "stale": False}
+
+
+def _align_model(language: str):
+	"""Cached alignment model per language."""
+	if language not in _cache["align"]:
+		_cache["align"][language] = load_align_model(language, DEVICE)
+	return _cache["align"][language]
 
 
 def _asr(name: str, language: Optional[str], hint: str):
@@ -266,10 +322,8 @@ def export(project: dict, fmt: str, speakers: bool = False, max_len: int = 42) -
 
 # ---------- routes ----------
 
-def attach(app: FastAPI, align_langs: list[str]) -> None:
+def attach(app: FastAPI) -> None:
 	"""Mount the editor page and its API on Gradio's FastAPI app."""
-	global ALIGN_LANGS
-	ALIGN_LANGS = align_langs
 
 	@app.get("/editor")
 	def page():
@@ -332,6 +386,7 @@ def attach(app: FastAPI, align_langs: list[str]) -> None:
 			clip = _audio(p)[int(start * SAMPLE_RATE): int(end * SAMPLE_RATE)]
 			model = _asr(str(body.get("model", "large-v3")), p["language"], glossary_hint())
 			if hasattr(model, "_transcribe_segments"):  # Parakeet
+				_align_model(p["language"])  # load before NeMo runs (see models.load_align_model)
 				text = model._transcribe_segments([clip], None)[0]
 			else:
 				text = " ".join(s["text"].strip() for s in model.transcribe(clip, batch_size=1, language=p["language"])["segments"])
@@ -352,6 +407,11 @@ def attach(app: FastAPI, align_langs: list[str]) -> None:
 		segs = _clean_segments(body.get("segments", p["segments"]))
 		result = whisperx.assign_word_speakers(turns, {"segments": [dict(s) for s in segs]})
 		return _clean_segments(result["segments"])
+
+	@app.post("/editor/api/resegment")
+	def resegment_route(body: dict = Body(...)):
+		max_chars = max(20, min(int(body.get("max_chars", 84)), 400))
+		return resegment(_clean_segments(body.get("segments", [])), max_chars, float(body.get("max_dur", 7.0)))
 
 	@app.get("/editor/api/p/{pid}/export")
 	def export_file(pid: str, fmt: str = "srt", speakers: bool = False, max_len: int = 42):
