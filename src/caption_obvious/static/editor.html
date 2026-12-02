@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Subtitle editor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root { --bg:#111418; --panel:#1a1f26; --line:#2a313b; --text:#e6e9ee; --muted:#8a94a3; --accent:#f97316;
+  --ok:#22c55e; --warn:#eab308; --bad:#ef4444; --sel:#24303f; --act:#2c2416; }
+* { box-sizing:border-box; }
+body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
+button, select, input, textarea { font:inherit; color:inherit; background:#232a33; border:1px solid var(--line); border-radius:6px; }
+button { padding:4px 10px; cursor:pointer; } button:hover { border-color:var(--accent); } button:disabled { opacity:.5; cursor:default; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+header { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:8px 12px; border-bottom:1px solid var(--line); background:var(--panel); }
+header h1 { font-size:15px; margin:0 10px 0 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:28ch; }
+.sep { width:1px; height:22px; background:var(--line); margin:0 4px; }
+#status { color:var(--muted); font-size:12px; min-width:9ch; } #status.err { color:var(--bad); }
+label.tog { display:flex; gap:4px; align-items:center; font-size:13px; color:var(--muted); }
+main { flex:1; display:grid; grid-template-columns:minmax(380px, 46%) 1fr; min-height:0; }
+#left { display:flex; flex-direction:column; border-right:1px solid var(--line); min-height:0; }
+#player { position:relative; background:#000; display:flex; justify-content:center; }
+#player video, #player audio { width:100%; max-height:52vh; display:block; }
+#player.audio { flex-direction:column; min-height:120px; }
+#cap { position:absolute; left:5%; right:5%; bottom:12%; text-align:center; pointer-events:none; }
+#cap span.c { background:rgba(0,0,0,.72); padding:2px 8px; border-radius:4px; font-size:clamp(15px, 2.2vw, 24px); white-space:pre-wrap; box-decoration-break:clone; -webkit-box-decoration-break:clone; line-height:1.6; }
+#cap .w.now { color:#fde047; } #cap .spk { color:#93c5fd; font-size:.8em; }
+#player.audio #cap { position:static; padding:8px; }
+#wavewrap { position:relative; height:130px; border-top:1px solid var(--line); border-bottom:1px solid var(--line); cursor:crosshair; }
+#wave { width:100%; height:100%; display:block; }
+#transport { display:flex; gap:6px; align-items:center; padding:6px 10px; flex-wrap:wrap; }
+#time { font-variant-numeric:tabular-nums; min-width:15ch; }
+#side { padding:8px 10px; overflow:auto; flex:1; font-size:13px; color:var(--muted); }
+#side h2 { font-size:13px; color:var(--text); margin:10px 0 4px; }
+#side table { border-collapse:collapse; width:100%; } #side td { padding:2px; } #side td input { width:100%; padding:3px 5px; }
+kbd { background:#2a313b; border-radius:4px; padding:0 5px; font-size:12px; color:var(--text); }
+#right { display:flex; flex-direction:column; min-height:0; }
+#tools { display:flex; gap:6px; padding:6px 10px; border-bottom:1px solid var(--line); flex-wrap:wrap; align-items:center; }
+#tools input[type=text] { padding:4px 6px; width:14ch; }
+#list { flex:1; overflow:auto; padding:6px 10px 40vh; }
+.row { display:grid; grid-template-columns:42px 1fr; gap:4px 8px; padding:6px; border:1px solid transparent; border-radius:8px; margin-bottom:4px; }
+.row.sel { background:var(--sel); border-color:#3b4a5e; } .row.act { box-shadow:inset 3px 0 0 var(--accent); }
+.row.hidden { display:none; }
+.num { color:var(--muted); font-size:12px; text-align:right; padding-top:4px; }
+.meta { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.meta input.t { width:11ch; padding:2px 5px; font-variant-numeric:tabular-nums; } .meta input.t.bad { border-color:var(--bad); }
+.meta input.spk { width:12ch; padding:2px 5px; }
+.meta .dur { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+.flag { font-size:11px; padding:0 6px; border-radius:10px; background:#3a2a10; color:var(--warn); }
+.flag.e { background:#3b1717; color:#fca5a5; }
+.acts { margin-left:auto; display:flex; gap:3px; } .acts button { padding:1px 7px; font-size:12px; }
+.row textarea { grid-column:2; width:100%; resize:vertical; padding:5px 7px; min-height:2.4em; }
+.words { grid-column:2; display:flex; flex-wrap:wrap; gap:2px 4px; font-size:12px; color:var(--muted); }
+.words span { cursor:pointer; border-radius:3px; padding:0 2px; } .words span:hover { background:#2a313b; }
+.words .lo { background:#4a1d1d; color:#fecaca; } .words .mid { background:#3d3412; color:#fde68a; }
+.words .now { outline:1px solid var(--accent); color:var(--text); }
+.words.stale { opacity:.45; font-style:italic; }
+.cand { grid-column:2; display:flex; gap:6px; align-items:center; font-size:13px; background:#16271d; border:1px solid #1f5130; padding:4px 8px; border-radius:6px; }
+.cand span { flex:1; }
+.spk0 { color:#93c5fd } .spk1 { color:#fca5a5 } .spk2 { color:#86efac } .spk3 { color:#fde047 } .spk4 { color:#d8b4fe } .spk5 { color:#fdba74 }
+dialog { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:10px; max-width:520px; }
+dialog::backdrop { background:rgba(0,0,0,.6); }
+.toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:#2a313b; padding:8px 14px; border-radius:8px; max-width:80vw; box-shadow:0 4px 18px rgba(0,0,0,.5); z-index:9; }
+.toast.err { background:#5b1b1b; }
+.sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Subtitle editor</h1>
+  <span id="status" role="status" aria-live="polite"></span>
+  <button id="undo" title="Undo (Ctrl+Z)">↶ Undo</button>
+  <button id="redo" title="Redo (Ctrl+Shift+Z)">↷ Redo</button>
+  <span class="sep"></span>
+  <label class="tog" title="Language used for word alignment">Language <select id="lang"></select></label>
+  <button id="alignAll" title="Recompute word timestamps for all out-of-date lines">Re-align</button>
+  <button id="diarize" title="Detect speakers (needs HF_TOKEN)">Detect speakers</button>
+  <span class="sep"></span>
+  <label class="tog">Max line <input id="maxlen" type="number" min="20" max="80" value="42" style="width:5ch"></label>
+  <label class="tog"><input id="spkExport" type="checkbox"> speakers</label>
+  <select id="fmt" aria-label="Export format"><option value="srt">SRT</option><option value="vtt">VTT</option><option value="ass">ASS</option><option value="txt">TXT</option><option value="json">JSON</option></select>
+  <button id="export">Export</button>
+  <button id="burn" title="Render the video with subtitles burned in">Burn into video</button>
+  <span class="sep"></span>
+  <button id="help" title="Keyboard shortcuts (?)">?</button>
+</header>
+<main>
+  <section id="left">
+    <div id="player"><div id="cap" aria-hidden="true"></div></div>
+    <div id="wavewrap"><canvas id="wave" aria-label="Waveform: click to seek, drag line edges to retime, Ctrl+wheel to zoom"></canvas></div>
+    <div id="transport">
+      <button id="play" title="Play/pause (Ctrl+Space)">▶</button>
+      <span id="time">0:00.000</span>
+      <label class="tog" title="Alt+S">Speed <select id="speed"><option>1</option><option>0.75</option><option>0.5</option><option>1.25</option></select></label>
+      <label class="tog" title="Alt+L"><input id="loop" type="checkbox"> Loop line</label>
+      <label class="tog" title="Alt+W"><input id="follow" type="checkbox" checked> Follow playback</label>
+      <label class="tog">Model <select id="model">
+        <option>large-v3</option><option>medium</option><option>small</option><option>base</option><option value="nvidia/parakeet-tdt-0.6b-v3">Parakeet v3</option>
+      </select></label>
+    </div>
+    <div id="side">
+      <h2>Glossary <small>(names &amp; terms; also used as a hint for re-transcription and in the Faster Whisper tab)</small></h2>
+      <table id="gloss"></table>
+      <button id="glossAdd">+ term</button> <button id="glossApply">Apply to all lines</button>
+    </div>
+  </section>
+  <section id="right">
+    <div id="tools">
+      <input id="find" type="text" placeholder="Find" aria-label="Find">
+      <input id="repl" type="text" placeholder="Replace with" aria-label="Replace with">
+      <label class="tog"><input id="re" type="checkbox"> regex</label>
+      <label class="tog"><input id="case" type="checkbox"> case</label>
+      <button id="findNext">Next</button><button id="replAll">Replace all</button>
+      <span class="sep"></span>
+      <label class="tog">Show <select id="filter"><option value="all">all lines</option><option value="issues">lines with issues</option><option value="low">low-confidence words</option></select></label>
+      <span id="qc" class="tog"></span>
+    </div>
+    <div id="list" role="list"></div>
+  </section>
+</main>
+<dialog id="helpDlg">
+  <h3 style="margin-top:0">Keyboard shortcuts</h3>
+  <p><small>On a Mac, use <kbd>⌥ Option</kbd> for <kbd>Alt</kbd> and <kbd>⌘ Cmd</kbd> for <kbd>Ctrl</kbd>.</small></p>
+  <p><kbd>Ctrl</kbd>+<kbd>Space</kbd> play/pause (<kbd>Space</kbd> when not typing)<br>
+  <kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> previous/next line &nbsp; <kbd>Alt</kbd>+<kbd>N</kbd> next issue or low-confidence line<br>
+  <kbd>Alt</kbd>+<kbd>I</kbd> / <kbd>Alt</kbd>+<kbd>O</kbd> set line start / end to the playhead<br>
+  <kbd>Alt</kbd>+<kbd>←</kbd>/<kbd>→</kbd> move start ∓0.1 s &nbsp; add <kbd>Shift</kbd> for the end<br>
+  <kbd>Ctrl</kbd>+<kbd>Enter</kbd> split line at the cursor &nbsp; <kbd>Alt</kbd>+<kbd>M</kbd> merge with next<br>
+  <kbd>Alt</kbd>+<kbd>A</kbd> add a line at the playhead &nbsp; <kbd>Alt</kbd>+<kbd>D</kbd> delete line<br>
+  <kbd>Alt</kbd>+<kbd>R</kbd> re-transcribe line with the selected model<br>
+  <kbd>Alt</kbd>+<kbd>L</kbd> loop line &nbsp; <kbd>Alt</kbd>+<kbd>S</kbd> speed &nbsp; <kbd>Alt</kbd>+<kbd>W</kbd> follow playback<br>
+  <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo &nbsp; <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> redo</p>
+  <p>Waveform: click to seek, drag a line's edge to retime it, wheel to scroll, <kbd>Ctrl</kbd>+wheel to zoom.<br>
+  Edited text gets new word timings automatically when you leave the line.</p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const pid = new URLSearchParams(location.search).get("p");
+const API = `editor/api/p/${pid}`;
+let P = null, segs = [], peaks = { rate: 50, data: [] }, glossary = [];
+let sel = 0, act = -1, media = null;
+let undoStack = [], redoStack = [], typingSnap = null;
+const view = { t0: 0, span: 15 };
+const MAXLEN = () => +$("maxlen").value || 42;
+
+// ---------- helpers ----------
+const fmt = (t) => { if (!isFinite(t)) return "–"; const neg = t < 0; t = Math.abs(t); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60;
+  return (neg ? "-" : "") + (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + s.toFixed(3).padStart(6, "0"); };
+const parseT = (v) => { const p = String(v).trim().replace(",", ".").split(":"); if (!p.every((x) => x !== "" && !isNaN(x))) return NaN; return p.reduce((a, x) => a * 60 + +x, 0); };
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function toast(msg, err) { const d = document.createElement("div"); d.className = "toast" + (err ? " err" : ""); d.textContent = msg; d.setAttribute("role", "alert"); document.body.append(d); setTimeout(() => d.remove(), err ? 7000 : 2500); }
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch (e) {} throw new Error(m); }
+  return r;
+}
+const typing = (el) => el && (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !["checkbox", "button"].includes(el.type)) || el.tagName === "SELECT");
+const spkClass = (s) => { if (!s) return ""; const ids = [...new Set(segs.map((x) => x.speaker).filter(Boolean))]; return "spk" + (ids.indexOf(s) % 6); };
+function wrapLines(text, max) { // same rule as the export (utils.alignments2subtitles)
+  const out = []; let t = text.split(/\s+/).join(" ");
+  while (t) { if (t.length <= max) { out.push(t); break; } let i = t.lastIndexOf(" ", max); if (i < 0) i = max; out.push(t.slice(0, i)); t = t.slice(i + 1); }
+  return out;
+}
+
+// ---------- quality checks ----------
+function issues(i) {
+  const s = segs[i], n = segs[i + 1], out = [], dur = s.end - s.start;
+  if (!(dur > 0)) out.push(["end ≤ start", 1]);
+  else {
+    const cps = s.text.replace(/\s+/g, " ").length / dur;
+    if (cps > 20) out.push([`${cps.toFixed(0)} chars/s`, 1]); else if (cps > 17) out.push([`${cps.toFixed(0)} chars/s`, 0]);
+    if (dur < 0.83) out.push(["short", 0]); if (dur > 7) out.push(["long", 0]);
+  }
+  if (n) { const gap = n.start - s.end; if (gap < -0.001) out.push(["overlaps next", 1]); else if (gap > 0 && gap < 0.08) out.push(["gap < 2 frames", 0]); }
+  if (wrapLines(s.text, MAXLEN()).length > 2) out.push(["> 2 lines", 0]);
+  if (!s.text.trim()) out.push(["empty", 1]);
+  return out;
+}
+const lowConf = (s) => !s.stale && s.words.some((w) => w.score !== undefined && w.score < 0.5);
+
+// ---------- history & autosave ----------
+const snap = () => JSON.stringify(segs);
+function pushHistory(state = snap()) { undoStack.push(state); if (undoStack.length > 300) undoStack.shift(); redoStack = []; }
+function change(fn, { history = true, rerender = true } = {}) { if (history) pushHistory(); fn(); if (rerender) renderList(); else refreshFlags(); dirty(); drawWave(); }
+function undo() { if (!undoStack.length) return; redoStack.push(snap()); segs = JSON.parse(undoStack.pop()); typingSnap = null; renderList(); dirty(); drawWave(); }
+function redo() { if (!redoStack.length) return; undoStack.push(snap()); segs = JSON.parse(redoStack.pop()); renderList(); dirty(); drawWave(); }
+let saveTimer = null, saving = false, pending = false;
+const LS = `subed:${pid}`;
+function dirty() {
+  localStorage.setItem(LS, JSON.stringify({ t: Date.now(), segments: segs, language: $("lang").value }));
+  setStatus("Unsaved…"); clearTimeout(saveTimer); saveTimer = setTimeout(save, 800);
+}
+async function save() {
+  if (saving) { pending = true; return; }
+  saving = true;
+  try {
+    const r = await api(API, { method: "PUT", body: JSON.stringify({ segments: segs, language: $("lang").value }) });
+    P.updated = (await r.json()).updated; localStorage.removeItem(LS); setStatus("Saved");
+  } catch (e) { setStatus("Not saved – kept in browser", true); }
+  saving = false; if (pending) { pending = false; save(); }
+}
+function setStatus(t, err) { const s = $("status"); s.textContent = t; s.classList.toggle("err", !!err); }
+window.addEventListener("beforeunload", (e) => { if (localStorage.getItem(LS)) { save(); e.preventDefault(); } });
+
+// ---------- list ----------
+function rowHTML(s, i) {
+  const words = s.words.length ? s.words.map((w, k) => `<span data-k="${k}" class="${w.score === undefined ? "" : w.score < 0.5 ? "lo" : w.score < 0.75 ? "mid" : ""}" title="${w.score === undefined ? "no timing" : "confidence " + Math.round(w.score * 100) + "%"}">${esc(w.word)}</span>`).join("")
+    : `<em>${s.text ? "no word timings – Re-align to get them" : ""}</em>`;
+  return `<div class="num">${i + 1}</div>
+  <div class="meta">
+    <input class="t" data-f="start" value="${fmt(s.start)}" aria-label="Start of line ${i + 1}">→
+    <input class="t" data-f="end" value="${fmt(s.end)}" aria-label="End of line ${i + 1}">
+    <span class="dur">${(s.end - s.start).toFixed(2)}s</span>
+    <input class="spk ${spkClass(s.speaker)}" data-f="speaker" value="${esc(s.speaker || "")}" placeholder="speaker" aria-label="Speaker of line ${i + 1}">
+    <span class="flags"></span>
+    <span class="acts">
+      <button data-a="retx" title="Re-transcribe with the selected model (Alt+R)">⟳ ASR</button>
+      <button data-a="merge" title="Merge with next (Alt+M)">⇣ merge</button>
+      <button data-a="add" title="Add a line after (Alt+A)">+</button>
+      <button data-a="del" title="Delete (Alt+D)" aria-label="Delete line ${i + 1}">✕</button>
+    </span>
+  </div>
+  <textarea rows="${Math.max(1, Math.ceil(s.text.length / 60))}" aria-label="Text of line ${i + 1}">${esc(s.text)}</textarea>
+  <div class="words${s.stale ? " stale" : ""}">${words}</div>${s.cand !== undefined ? `<div class="cand"><span><b>${esc($("model").selectedOptions[0].text)}:</b> ${esc(s.cand || "(nothing heard)")}</span><button data-a="use">Use</button><button data-a="dismiss">Dismiss</button></div>` : ""}`;
+}
+function renderList() {
+  const list = $("list"), top = list.scrollTop;
+  list.innerHTML = segs.map((s, i) => `<div class="row" role="listitem" data-i="${i}">${rowHTML(s, i)}</div>`).join("");
+  list.scrollTop = top; sel = Math.min(sel, segs.length - 1); act = -1;
+  refreshFlags(); markSel(false);
+}
+const rowEl = (i) => $("list").children[i];
+function renderRow(i) { const r = rowEl(i); if (!r) return; const ta = r.querySelector("textarea"), focused = document.activeElement === ta, pos = ta && ta.selectionStart;
+  r.innerHTML = rowHTML(segs[i], i); if (focused) { const t = r.querySelector("textarea"); t.focus(); t.selectionStart = t.selectionEnd = pos; } refreshFlags(); }
+function refreshFlags() {
+  let nIss = 0, nLow = 0; const f = $("filter").value;
+  segs.forEach((s, i) => {
+    const r = rowEl(i); if (!r) return; const iss = issues(i), low = lowConf(s);
+    if (iss.length) nIss++; if (low) nLow++;
+    r.querySelector(".flags").innerHTML = iss.map(([t, e]) => `<span class="flag${e ? " e" : ""}">${t}</span>`).join("") + (low ? `<span class="flag">low confidence</span>` : "");
+    r.classList.toggle("hidden", (f === "issues" && !iss.length) || (f === "low" && !low));
+  });
+  $("qc").textContent = `${segs.length} lines · ${nIss} with issues · ${nLow} low confidence`;
+}
+function markSel(scroll = true) {
+  [...$("list").children].forEach((r, i) => { r.classList.toggle("sel", i === sel); });
+  if (scroll && rowEl(sel)) rowEl(sel).scrollIntoView({ block: "center", behavior: "smooth" });
+}
+function select(i, seek = true, scroll = true) {
+  if (i < 0 || i >= segs.length) return; sel = i; markSel(scroll);
+  if (seek && media) media.currentTime = segs[i].start; drawWave();
+}
+
+$("list").addEventListener("focusin", (e) => {
+  const r = e.target.closest(".row"); if (!r) return; const i = +r.dataset.i;
+  if (i !== sel) { sel = i; markSel(false); drawWave(); }
+  if (e.target.tagName === "TEXTAREA") typingSnap = snap();
+});
+$("list").addEventListener("input", (e) => {
+  const r = e.target.closest(".row"); if (!r || e.target.tagName !== "TEXTAREA") return; const s = segs[+r.dataset.i];
+  if (typingSnap) { pushHistory(typingSnap); typingSnap = null; }
+  s.text = e.target.value; s.stale = true; r.querySelector(".words").classList.add("stale"); refreshFlags(); dirty(); drawWave();
+});
+$("list").addEventListener("focusout", (e) => {
+  const r = e.target.closest(".row"); if (!r) return; const i = +r.dataset.i;
+  if (e.target.tagName === "TEXTAREA" && segs[i] && segs[i].stale && !r.contains(e.relatedTarget)) realign([i]);
+});
+$("list").addEventListener("change", (e) => {
+  const r = e.target.closest(".row"), f = e.target.dataset.f; if (!r || !f) return; const i = +r.dataset.i;
+  if (f === "speaker") return change(() => { segs[i].speaker = e.target.value.trim() || undefined; });
+  const v = parseT(e.target.value); if (isNaN(v)) { e.target.classList.add("bad"); return; }
+  change(() => { segs[i][f] = Math.max(0, v); }, { rerender: false }); renderRow(i);
+});
+$("list").addEventListener("click", (e) => {
+  const r = e.target.closest(".row"); if (!r) return; const i = +r.dataset.i;
+  const w = e.target.closest(".words span"); if (w) { const t = segs[i].words[+w.dataset.k].start; if (t !== undefined) { media.currentTime = t; } return; }
+  const a = e.target.closest("button") && e.target.closest("button").dataset.a;
+  if (a === "retx") retranscribe(i); else if (a === "merge") merge(i); else if (a === "add") addLine(i); else if (a === "del") delLine(i);
+  else if (a === "use") { change(() => { segs[i].text = segs[i].cand; delete segs[i].cand; segs[i].stale = true; }); realign([i]); }
+  else if (a === "dismiss") { delete segs[i].cand; renderRow(i); }
+  else if (!typing(e.target) && e.target.tagName !== "BUTTON") select(i, true, false);
+});
+
+// ---------- editing operations ----------
+function splitAt(i, pos) {
+  const s = segs[i], before = s.text.slice(0, pos).trim(), after = s.text.slice(pos).trim();
+  if (!before || !after) return toast("Put the cursor between two words to split");
+  const k = before.split(/\s+/).length; let t;
+  if (!s.stale && s.words.length) { const a = s.words[k - 1], b = s.words[k]; t = a && a.end !== undefined && b && b.start !== undefined ? (a.end + b.start) / 2 : a && a.end; }
+  if (t === undefined || !(t > s.start && t < s.end)) t = media && media.currentTime > s.start && media.currentTime < s.end ? media.currentTime : s.start + (s.end - s.start) * before.length / (before.length + after.length);
+  change(() => {
+    const words = s.stale ? [] : s.words;
+    segs.splice(i, 1, { ...s, end: +t.toFixed(3), text: before, words: words.slice(0, k) }, { ...s, start: +t.toFixed(3), text: after, words: words.slice(k) });
+  });
+  select(i + 1, false); const ta = rowEl(i + 1).querySelector("textarea"); ta.focus(); ta.selectionStart = ta.selectionEnd = 0;
+}
+function merge(i) {
+  if (i >= segs.length - 1) return;
+  change(() => { const a = segs[i], b = segs[i + 1];
+    segs.splice(i, 2, { ...a, end: Math.max(a.end, b.end), text: (a.text + " " + b.text).trim(), words: [...a.words, ...b.words], stale: a.stale || b.stale }); });
+  select(i, false);
+}
+function addLine(i) {
+  const t = media ? media.currentTime : 0, prev = segs[i], next = segs[i + 1];
+  let start = prev && t >= prev.end ? t : prev ? prev.end : t, end = Math.min(start + 2, next ? next.start : start + 2);
+  if (end <= start) end = start + 1;
+  change(() => segs.splice(i + 1, 0, { start: +start.toFixed(3), end: +end.toFixed(3), text: "", words: [] }));
+  select(i + 1, false); rowEl(i + 1).querySelector("textarea").focus();
+}
+function addAtPlayhead() {
+  const t = media.currentTime; let i = segs.findIndex((s) => s.start > t); if (i < 0) i = segs.length;
+  addLine(i - 1);
+}
+function delLine(i) { if (!segs.length) return; change(() => segs.splice(i, 1)); select(Math.min(i, segs.length - 1), false); }
+function setEdge(f, t) { const i = sel; if (!segs[i]) return; change(() => { segs[i][f] = Math.max(0, +t.toFixed(3)); }, { rerender: false }); renderRow(i); }
+
+async function realign(idx) {
+  idx = idx.filter((i) => segs[i] && segs[i].text.trim()); if (!idx.length) return;
+  const sent = idx.map((i) => ({ i, text: segs[i].text, start: segs[i].start, end: segs[i].end }));
+  setStatus(`Aligning ${idx.length} line(s)…`);
+  try {
+    const out = await (await api(`${API}/align`, { method: "POST", body: JSON.stringify({ segments: sent, language: $("lang").value }) })).json();
+    sent.forEach((x, k) => { const s = segs[x.i]; // apply only if the line was not edited meanwhile
+      if (s && s.text === x.text && s.start === x.start && s.end === x.end) { s.words = out[k].words; s.stale = false; renderRow(x.i); } });
+    dirty(); setStatus("Aligned");
+  } catch (e) { toast("Alignment failed: " + e.message, true); setStatus("Alignment failed", true); }
+}
+async function retranscribe(i) {
+  const s = segs[i]; setStatus(`Transcribing line ${i + 1} with ${$("model").selectedOptions[0].text}… (first use loads the model)`);
+  try {
+    const { text } = await (await api(`${API}/transcribe`, { method: "POST", body: JSON.stringify({ start: s.start, end: s.end, model: $("model").value }) })).json();
+    s.cand = text; renderRow(i); setStatus("Suggestion ready");
+  } catch (e) { toast("Transcription failed: " + e.message, true); setStatus("", false); }
+}
+
+// ---------- find / replace / glossary ----------
+function matcher(src, global) { if (!src) return null; const flags = (global ? "g" : "") + ($("case").checked ? "" : "i");
+  try { return new RegExp($("re").checked ? src : src.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags); } catch (e) { toast("Invalid regex", true); return null; } }
+function findNext() {
+  const m = matcher($("find").value); if (!m) return;
+  for (let k = 1; k <= segs.length; k++) { const i = (sel + k) % segs.length; const hit = segs[i].text.match(m);
+    if (hit) { select(i); const ta = rowEl(i).querySelector("textarea"); ta.focus(); ta.setSelectionRange(hit.index, hit.index + hit[0].length); return; } }
+  toast("No match");
+}
+function replaceAll(pairs) {
+  const changed = [];
+  change(() => segs.forEach((s, i) => { let t = s.text; pairs.forEach(([m, r]) => { t = t.replace(m, r); }); if (t !== s.text) { s.text = t; s.stale = true; changed.push(i); } }));
+  toast(`${changed.length} line(s) changed`); realign(changed);
+}
+$("findNext").onclick = findNext;
+$("find").addEventListener("keydown", (e) => { if (e.key === "Enter") findNext(); });
+$("replAll").onclick = () => { const m = matcher($("find").value, true); if (m) replaceAll([[m, $("repl").value]]); };
+function renderGloss() {
+  $("gloss").innerHTML = glossary.map((g, k) => `<tr><td><input data-k="${k}" data-f="from" value="${esc(g.from)}" placeholder="heard as" aria-label="Heard as"></td><td>→</td><td><input data-k="${k}" data-f="to" value="${esc(g.to)}" placeholder="correct spelling" aria-label="Correct spelling"></td><td><button data-k="${k}" aria-label="Remove term">✕</button></td></tr>`).join("");
+}
+let glossTimer;
+const saveGloss = () => { clearTimeout(glossTimer); glossTimer = setTimeout(() => api("editor/api/glossary", { method: "PUT", body: JSON.stringify(glossary) }).catch((e) => toast("Glossary not saved: " + e.message, true)), 500); };
+$("gloss").addEventListener("input", (e) => { const k = e.target.dataset.k; if (k === undefined) return; glossary[k][e.target.dataset.f] = e.target.value; saveGloss(); });
+$("gloss").addEventListener("click", (e) => { if (e.target.tagName === "BUTTON") { glossary.splice(+e.target.dataset.k, 1); renderGloss(); saveGloss(); } });
+$("glossAdd").onclick = () => { glossary.push({ from: "", to: "" }); renderGloss(); $("gloss").querySelector("tr:last-child input").focus(); };
+$("glossApply").onclick = () => replaceAll(glossary.filter((g) => g.from.trim()).map((g) => [new RegExp(`(?<![\\p{L}\\p{N}])${g.from.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "giu"), g.to]));
+
+// ---------- player, caption overlay, follow ----------
+function activeIndex(t) { let lo = 0, hi = segs.length - 1, r = -1; while (lo <= hi) { const m = (lo + hi) >> 1; if (segs[m].start <= t) { r = m; lo = m + 1; } else hi = m - 1; }
+  for (let i = r; i >= 0 && i > r - 3; i--) if (segs[i].end > t) return i; return -1; }
+function tick() {
+  const t = media.currentTime; $("time").textContent = fmt(t) + " / " + fmt(P.duration);
+  if ($("loop").checked && segs[sel] && !media.paused && (t >= segs[sel].end || t < segs[sel].start - 0.5)) media.currentTime = segs[sel].start;
+  const a = activeIndex(t);
+  if (a !== act) {
+    if (rowEl(act)) rowEl(act).classList.remove("act"); act = a;
+    if (rowEl(a)) { rowEl(a).classList.add("act");
+      if ($("follow").checked && !media.paused && !typing(document.activeElement) && !$("loop").checked) { sel = a; markSel(true); } }
+  }
+  const s = segs[a], cap = $("cap");
+  if (s) {
+    const wi = s.stale ? -1 : s.words.findIndex((w) => w.start !== undefined && w.start <= t && t < (w.end ?? w.start + 0.3));
+    const body = !s.stale && s.words.length ? s.words.map((w, k) => `<span class="w${k === wi ? " now" : ""}">${esc(w.word)}</span>`).join(" ") : esc(s.text);
+    cap.innerHTML = `<span class="c">${s.speaker ? `<span class="spk">${esc(s.speaker)}: </span>` : ""}${body}</span>`;
+    const ws = rowEl(a) && rowEl(a).querySelector(".words");
+    if (ws) ws.querySelectorAll("span").forEach((el, k) => el.classList.toggle("now", k === wi));
+  } else cap.innerHTML = "";
+  if (!media.paused && $("follow").checked && (t < view.t0 || t > view.t0 + view.span * 0.85)) view.t0 = Math.max(0, t - view.span * 0.15);
+  drawWave();
+  $("play").textContent = media.paused ? "▶" : "❚❚";
+}
+function loop() { if (media && !media.paused) tick(); requestAnimationFrame(loop); }
+const togglePlay = () => (media.paused ? media.play() : media.pause());
+$("play").onclick = togglePlay;
+$("speed").onchange = () => { media.playbackRate = +$("speed").value; };
+
+// ---------- waveform ----------
+const cv = $("wave"), ctx = cv.getContext("2d");
+let drag = null, hoverEdge = null;
+const xOf = (t) => (t - view.t0) / view.span * cv.clientWidth, tOf = (x) => view.t0 + x / cv.clientWidth * view.span;
+function drawWave() {
+  const W = cv.clientWidth, H = cv.clientHeight, dpr = devicePixelRatio || 1;
+  if (cv.width !== W * dpr || cv.height !== H * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  // segments
+  segs.forEach((s, i) => { if (s.end < view.t0 || s.start > view.t0 + view.span) return;
+    const x0 = xOf(s.start), x1 = xOf(s.end), bad = issues(i).some((x) => x[1]);
+    ctx.fillStyle = i === sel ? "rgba(249,115,22,.28)" : i % 2 ? "rgba(96,165,250,.14)" : "rgba(96,165,250,.22)"; ctx.fillRect(x0, 0, x1 - x0, H);
+    ctx.fillStyle = bad ? "#ef4444" : i === sel ? "#f97316" : "#60a5fa"; ctx.fillRect(x0, 0, 2, H); ctx.fillRect(x1 - 2, 0, 2, H);
+    ctx.fillStyle = "#e6e9ee"; ctx.font = "11px system-ui"; ctx.save(); ctx.beginPath(); ctx.rect(x0 + 4, 0, Math.max(0, x1 - x0 - 8), H); ctx.clip();
+    ctx.fillText(`${i + 1}. ${s.speaker ? s.speaker + ": " : ""}${s.text}`, x0 + 5, 13); ctx.restore(); });
+  // peaks
+  const mid = H / 2 + 6, amp = (H - 26) / 2; ctx.fillStyle = "#94a3b8";
+  for (let x = 0; x < W; x++) { const a = Math.floor(tOf(x) * peaks.rate), b = Math.max(a + 1, Math.floor(tOf(x + 1) * peaks.rate)); let m = 0;
+    for (let k = Math.max(0, a); k < Math.min(b, peaks.data.length); k++) m = Math.max(m, peaks.data[k]);
+    const h = Math.max(0.5, m / 100 * amp); ctx.fillRect(x, mid - h, 1, h * 2); }
+  // ticks
+  const step = [0.5, 1, 2, 5, 10, 30, 60, 300].find((s) => W / view.span * s > 70) || 600;
+  ctx.fillStyle = "#8a94a3"; ctx.font = "10px system-ui";
+  for (let t = Math.ceil(view.t0 / step) * step; t < view.t0 + view.span; t += step) { const x = xOf(t); ctx.fillRect(x, H - 6, 1, 6); ctx.fillText(fmt(t).replace(/\.\d+$/, ""), x + 2, H - 2); }
+  if (media) { const x = xOf(media.currentTime); ctx.fillStyle = "#fde047"; ctx.fillRect(x - 1, 0, 2, H); }
+}
+function edgeAt(x) { for (let i = 0; i < segs.length; i++) { const s = segs[i];
+  if (Math.abs(xOf(s.start) - x) < 6) return { i, f: "start" }; if (Math.abs(xOf(s.end) - x) < 6) return { i, f: "end" }; } return null; }
+cv.addEventListener("mousedown", (e) => {
+  const x = e.offsetX, ed = edgeAt(x);
+  if (ed) { drag = { ...ed, before: snap() }; sel = ed.i; markSel(true); return; }
+  const t = tOf(x); if (media) media.currentTime = Math.max(0, t);
+  const i = segs.findIndex((s) => s.start <= t && t < s.end); if (i >= 0) { sel = i; markSel(true); }
+  tick();
+});
+cv.addEventListener("mousemove", (e) => {
+  if (!drag) { hoverEdge = edgeAt(e.offsetX); cv.style.cursor = hoverEdge ? "ew-resize" : "crosshair"; return; }
+  const s = segs[drag.i]; let t = Math.max(0, tOf(e.offsetX));
+  if (drag.f === "start") t = Math.min(t, s.end - 0.05); else t = Math.max(t, s.start + 0.05);
+  s[drag.f] = +t.toFixed(3); drawWave();
+});
+window.addEventListener("mouseup", () => { if (!drag) return; const d = drag; drag = null;
+  if (snap() !== d.before) { pushHistory(d.before); renderRow(d.i); dirty(); } });
+cv.addEventListener("wheel", (e) => { e.preventDefault();
+  if (e.ctrlKey) { const t = tOf(e.offsetX); view.span = Math.min(Math.max(view.span * (e.deltaY > 0 ? 1.25 : 0.8), 2), Math.max(P.duration, 10)); view.t0 = Math.max(0, t - e.offsetX / cv.clientWidth * view.span); }
+  else view.t0 = Math.max(0, view.t0 + (e.deltaY || e.deltaX) / cv.clientWidth * view.span);
+  drawWave(); }, { passive: false });
+new ResizeObserver(drawWave).observe(cv);
+
+// ---------- keyboard ----------
+document.addEventListener("keydown", (e) => {
+  // on a Mac, Option+letter types a symbol (e.key is "ˆ"), so fall back to the physical key; Cmd works like Ctrl
+  const k = e.altKey && /^Key[A-Z]$/.test(e.code) && !/^[a-z]$/i.test(e.key) ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
+  const mod = e.ctrlKey || e.metaKey, inText = typing(e.target);
+  if ((mod && e.code === "Space") || (e.code === "Space" && !inText && !e.target.closest("button"))) { e.preventDefault(); return togglePlay(); }
+  if (mod && !e.altKey && (k === "z" || k === "y")) { e.preventDefault(); return (k === "y" || e.shiftKey) ? redo() : undo(); }
+  if (mod && e.key === "Enter" && e.target.tagName === "TEXTAREA") { e.preventDefault(); return splitAt(+e.target.closest(".row").dataset.i, e.target.selectionStart); }
+  if (e.key === "?" && !inText) return $("helpDlg").showModal();
+  if (!e.altKey || mod) return;
+  const t = media ? media.currentTime : 0, acts = {
+    arrowup: () => select(sel - 1), arrowdown: () => select(sel + 1),
+    arrowleft: () => setEdge(e.shiftKey ? "end" : "start", segs[sel][e.shiftKey ? "end" : "start"] - 0.1),
+    arrowright: () => setEdge(e.shiftKey ? "end" : "start", segs[sel][e.shiftKey ? "end" : "start"] + 0.1),
+    i: () => setEdge("start", t), o: () => setEdge("end", t), m: () => merge(sel), a: () => addAtPlayhead(), d: () => delLine(sel),
+    r: () => retranscribe(sel), l: () => { $("loop").checked = !$("loop").checked; }, w: () => { $("follow").checked = !$("follow").checked; },
+    s: () => { const o = $("speed"); o.selectedIndex = (o.selectedIndex + 1) % o.options.length; o.onchange(); toast("Speed " + o.value + "×"); },
+    n: () => { for (let j = 1; j <= segs.length; j++) { const i = (sel + j) % segs.length; if (issues(i).length || lowConf(segs[i])) return select(i); } toast("No issues left"); },
+  };
+  if (acts[k]) { e.preventDefault(); acts[k](); }
+});
+
+// ---------- toolbar ----------
+$("undo").onclick = undo; $("redo").onclick = redo; $("help").onclick = () => $("helpDlg").showModal();
+$("filter").onchange = refreshFlags; $("maxlen").oninput = refreshFlags;
+$("lang").onchange = () => { dirty(); if (confirm("Re-align all lines with the new language?")) realign(segs.map((_, i) => i)); };
+$("alignAll").onclick = () => { const idx = segs.map((s, i) => (s.stale || !s.words.length ? i : -1)).filter((i) => i >= 0);
+  if (!idx.length && !confirm("All lines have word timings. Re-align every line anyway?")) return; realign(idx.length ? idx : segs.map((_, i) => i)); };
+const exportQuery = () => `speakers=${$("spkExport").checked}&max_len=${MAXLEN()}`;
+$("export").onclick = async () => { await save(); location.href = `${API}/export?fmt=${$("fmt").value}&${exportQuery()}`; };
+$("burn").onclick = async () => {
+  await save(); const b = $("burn"); b.disabled = true; setStatus("Burning subtitles into the video… (can take a while)");
+  try { const r = await api(`${API}/burn?${exportQuery()}`, { method: "POST" }); const blob = await r.blob();
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = P.name.replace(/\.[^.]+$/, "") + "_subtitled.mp4"; a.click(); setStatus("Video ready");
+  } catch (e) { toast("Burn failed: " + e.message, true); setStatus(""); }
+  b.disabled = false;
+};
+$("diarize").onclick = async () => {
+  const n = prompt("Number of speakers (leave empty to detect automatically):", ""); if (n === null) return;
+  setStatus("Detecting speakers… (can take a while)"); await save();
+  try { const out = await (await api(`${API}/diarize`, { method: "POST", body: JSON.stringify(n ? { min_speakers: +n, max_speakers: +n } : {}) })).json();
+    change(() => out.forEach((o, i) => { if (segs[i]) segs[i].speaker = o.speaker; })); setStatus("Speakers assigned");
+  } catch (e) { toast(e.message, true); setStatus(""); }
+};
+
+// ---------- load ----------
+(async function init() {
+  if (!pid) { document.body.innerHTML = "<p style='padding:20px'>No project. Open one from the Subtitle editor tab.</p>"; return; }
+  try { P = await (await api(API)).json(); } catch (e) { document.body.innerHTML = `<p style="padding:20px">Could not open project: ${esc(e.message)}</p>`; return; }
+  [peaks, glossary] = await Promise.all([api(`${API}/peaks`).then((r) => r.json()), api("editor/api/glossary").then((r) => r.json())]);
+  segs = P.segments; document.title = $("title").textContent = P.name; $("title").title = P.name;
+  $("lang").innerHTML = P.align_langs.map((l) => `<option${l === P.language ? " selected" : ""}>${l}</option>`).join("");
+  const local = JSON.parse(localStorage.getItem(LS) || "null");
+  if (local && local.t / 1000 > (P.updated || 0) && confirm("This browser has unsaved edits for this project, newer than the saved version. Restore them?")) {
+    segs = local.segments; if (local.language) $("lang").value = local.language; dirty();
+  }
+  media = document.createElement(P.has_video ? "video" : "audio"); media.src = `${API}/media`; media.preload = "auto"; media.controls = !P.has_video;
+  $("player").prepend(media); $("player").classList.toggle("audio", !P.has_video);
+  media.addEventListener("click", togglePlay); ["seeked", "pause", "play", "loadedmetadata", "timeupdate"].forEach((ev) => media.addEventListener(ev, tick));
+  $("burn").disabled = !P.has_video;
+  if (!P.has_parakeet) $("model").querySelector('option[value*="parakeet"]').remove();  // no NeMo (Windows)
+  renderList(); renderGloss(); setStatus("Saved"); drawWave(); loop();
+})();
+</script>
+</body>
+</html>

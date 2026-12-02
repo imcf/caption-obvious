@@ -1,0 +1,28 @@
+"""Round-trip checks for subtitle import/export. Run: pixi run test"""
+import json
+import tempfile
+from pathlib import Path
+
+from caption_obvious.editor import _clean_segments, _time, export, import_subtitles
+
+project = {"language": "es", "segments": _clean_segments([
+	{"start": 1, "end": 2.5, "text": "Hola qué tal", "speaker": "SPEAKER_00",
+	 "words": [{"word": "Hola", "start": 1.0, "end": 1.4, "score": 0.9}, {"word": "qué", "score": float("nan")}]},
+	{"start": 3, "end": 4, "text": "Bien", "words": []},
+	{"start": 5, "end": 5, "text": "zero-length lines are not exported", "words": []},
+])}
+assert project["segments"][0]["words"][1] == {"word": "qué"}, "NaN scores must be dropped (invalid JSON)"
+assert _time("01:02:03,450") == 3723.45 and _time("02:03.5") == 123.5
+
+tmp = Path(tempfile.mkdtemp())
+for fmt in ("srt", "vtt", "json"):
+	(tmp / f"s.{fmt}").write_text(export(project, fmt, speakers=False), encoding="utf-8")
+	segs, _ = import_subtitles(str(tmp / f"s.{fmt}"))
+	assert [(s["start"], s["end"], s["text"]) for s in segs] == [(1.0, 2.5, "Hola qué tal"), (3.0, 4.0, "Bien")], (fmt, segs)
+assert "[SPEAKER_00] Hola" in export(project, "srt", speakers=True)
+assert "Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Hola qué tal" in export(project, "ass")
+long = {"language": "en", "segments": [{"start": 0, "end": 9, "text": "word " * 30, "words": []}]}
+assert all(len(line) <= 42 for line in export(long, "srt").splitlines()), "export must wrap at max_len"
+json.loads(export(project, "json"))
+assert "00:00:10,898 --> 00:00:59,999" in export({"segments": [{"start": 10.898, "end": 59.9994, "text": "x", "words": []}]}, "srt")
+print("ok")

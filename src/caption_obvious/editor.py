@@ -1,0 +1,376 @@
+"""
+Backend of the subtitle editor page (/editor), mounted on Gradio's FastAPI app.
+
+A project is a folder in outputs/editor/<id>/ holding project.json (segments
+with word timestamps, the source of truth), peaks.json (waveform) and, when
+the browser cannot play the source, a preview.mp4/m4a copy.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import torch
+import whisperx
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import FileResponse, Response
+
+from .config import MODELS_DIR
+from .models import HAS_NEMO
+from .utils import alignments2subtitles, float_to_time_str, srt_to_rows
+
+PROJECTS = Path("outputs") / "editor"
+GLOSSARY = Path("configs") / "glossary.json"
+PAGE = Path(__file__).resolve().parent / "static" / "editor.html"
+PEAKS_PER_SEC = 50
+SAMPLE_RATE = 16000
+ALIGN_LANGS: list[str] = ["en"]  # set by attach()
+ALLOW_LOCAL_PATHS = True  # main.py turns this off for --share
+PLAYABLE_EXT = {".mp4", ".m4v", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".ogg", ".oga", ".flac", ".opus"}
+PLAYABLE_VCODECS = {"h264", "vp8", "vp9", "av1"}
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# absolute, because burn() runs ffmpeg from inside the project folder (relative PATH entries would break)
+FFMPEG = os.path.abspath(shutil.which("ffmpeg") or "ffmpeg")
+
+_gpu_lock = threading.Lock()  # one model job at a time
+# shortcut: one cached audio / ASR model, align models cached per language (duplicates main tab's
+# models in memory); fine for a single-user desktop tool, use a shared model registry if memory gets tight
+_cache: dict[str, Any] = {"audio": (None, None), "asr": (None, None), "align": {}}
+
+
+# ---------- projects ----------
+
+def _dir(pid: str) -> Path:
+	"""Project folder for an id, rejecting anything that is not one of our ids."""
+	if not re.fullmatch(r"[0-9a-f]{12}", pid or ""):
+		raise HTTPException(404, "Unknown project")
+	d = PROJECTS / pid
+	if not (d / "project.json").exists():
+		raise HTTPException(404, "Unknown project")
+	return d
+
+
+def _load(pid: str) -> dict:
+	return json.loads((_dir(pid) / "project.json").read_text(encoding="utf-8"))
+
+
+def _save(project: dict) -> None:
+	project["updated"] = time.time()
+	path = PROJECTS / project["id"] / "project.json"
+	tmp = path.with_suffix(".tmp")
+	tmp.write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
+	os.replace(tmp, path)  # atomic, so a crash mid-save never corrupts the project
+
+
+def _clean_segments(segments: list) -> list[dict]:
+	"""Keep only the fields the editor uses, with valid types (also the trust boundary for PUT)."""
+	out = []
+	for s in segments:
+		start, end = float(s.get("start", 0) or 0), float(s.get("end", 0) or 0)
+		seg = {"start": round(start, 3), "end": round(end, 3), "text": str(s.get("text", "")).strip()}
+		if s.get("speaker"):
+			seg["speaker"] = str(s["speaker"])
+		words = []
+		for w in s.get("words") or []:
+			word = {"word": str(w.get("word", ""))}
+			for k in ("start", "end", "score"):
+				if isinstance(w.get(k), (int, float)) and np.isfinite(w[k]):
+					word[k] = round(float(w[k]), 3)
+			words.append(word)
+		seg["words"] = words
+		if s.get("stale"):
+			seg["stale"] = True
+		out.append(seg)
+	return out
+
+
+def _time(value: str) -> float:
+	"""'01:02:03,450' / '02:03.450' / '3.4' -> seconds."""
+	parts = str(value).strip().replace(",", ".").split(":")
+	return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
+
+
+def import_subtitles(path: str) -> tuple[list[dict], Optional[str]]:
+	"""Read .srt/.vtt or a whisperx/app timestamps .json into segments (+ language if known)."""
+	if path.lower().endswith(".json"):
+		data = json.loads(Path(path).read_text(encoding="utf-8"))
+		return _clean_segments(data.get("segments", [])), data.get("language")
+	return [{"start": _time(s), "end": _time(e), "text": t, "words": []} for s, e, t in srt_to_rows(path)], None
+
+
+def _probe(media: str) -> tuple[str, str]:
+	"""(video codec, audio codec) of a media file, '' when absent."""
+	def codec(stream: str) -> str:
+		r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries",
+							"stream=codec_name", "-of", "csv=p=0", media], capture_output=True, text=True)
+		return r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
+	return codec("v:0"), codec("a:0")
+
+
+def _playable(media: str, folder: Path) -> tuple[str, bool]:
+	"""Path the browser can play (source or a transcoded preview) and whether it has video."""
+	vcodec, _ = _probe(media)
+	has_video = vcodec not in ("", "mjpeg", "png")  # cover art is not video
+	if Path(media).suffix.lower() in PLAYABLE_EXT and (not has_video or vcodec in PLAYABLE_VCODECS):
+		return media, has_video
+	print(f"Creating a browser-playable preview of {media}...")
+	if has_video:
+		out = folder / "preview.mp4"
+		cmd = ["-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-c:a", "aac"]
+	else:
+		out, cmd = folder / "preview.m4a", ["-vn", "-c:a", "aac"]
+	subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", media, *cmd, str(out)], check=True)
+	return str(out), has_video
+
+
+def _audio(project: dict) -> np.ndarray:
+	"""16 kHz mono audio of the project's media (last one cached)."""
+	key, audio = _cache["audio"]
+	if key != project["media"]:
+		audio = whisperx.load_audio(project["media"])
+		_cache["audio"] = (project["media"], audio)
+	return audio
+
+
+def create_project(media: str, segments: list, language: Optional[str] = None, name: Optional[str] = None,
+				   copy_media: bool = False) -> str:
+	"""
+	Create an editor project for a media file and its segments; returns the project id.
+	copy_media: keep a copy in the project (for uploads, which live in Gradio's temporary cache).
+	"""
+	media = str(Path(media).resolve())
+	if not os.path.isfile(media):
+		raise FileNotFoundError(media)
+	pid = uuid.uuid4().hex[:12]
+	folder = PROJECTS / pid
+	folder.mkdir(parents=True)
+	if copy_media:
+		media = str(shutil.copy2(media, folder / Path(media).name))
+	preview, has_video = _playable(media, folder)
+	project = {"id": pid, "name": name or Path(media).name, "media": media, "preview": preview,
+			   "has_video": has_video, "language": language if language in ALIGN_LANGS else "en",
+			   "segments": _clean_segments(segments)}
+	audio = _audio(project)
+	project["duration"] = len(audio) / SAMPLE_RATE
+	step = SAMPLE_RATE // PEAKS_PER_SEC
+	n = len(audio) // step
+	peaks = np.abs(audio[: n * step]).reshape(n, step).max(axis=1) if n else np.zeros(0)
+	peaks = np.round(peaks / max(float(peaks.max(initial=0)), 1e-6) * 100).astype(int)
+	(folder / "peaks.json").write_text(json.dumps({"rate": PEAKS_PER_SEC, "data": peaks.tolist()}))
+	_save(project)
+	return pid
+
+
+def list_projects() -> list[dict]:
+	"""Projects, most recently edited first."""
+	out = []
+	for f in PROJECTS.glob("*/project.json"):
+		try:
+			p = json.loads(f.read_text(encoding="utf-8"))
+			out.append({"id": p["id"], "name": p["name"], "updated": p.get("updated", 0), "lines": len(p["segments"])})
+		except (OSError, ValueError, KeyError):
+			continue
+	return sorted(out, key=lambda p: -p["updated"])
+
+
+# ---------- glossary ----------
+
+def read_glossary() -> list[dict]:
+	try:
+		return json.loads(GLOSSARY.read_text(encoding="utf-8"))
+	except (OSError, ValueError):
+		return []
+
+
+def glossary_hint() -> str:
+	"""Glossary target terms as a comma-separated hint for Whisper."""
+	return ", ".join(dict.fromkeys(g["to"] for g in read_glossary() if g.get("to")))
+
+
+# ---------- models ----------
+
+def _align_one(seg: dict, audio: np.ndarray, language: str) -> dict:
+	"""Word timestamps for one segment (whisperx may split it into sentences; merge them back)."""
+	if language not in _cache["align"]:
+		_cache["align"][language] = whisperx.load_align_model(language_code=language, device=DEVICE, model_dir=str(MODELS_DIR / "alignment"))
+	model, meta = _cache["align"][language]
+	if not seg["text"].strip() or seg["end"] <= seg["start"]:
+		return {**seg, "words": [], "stale": False}
+	res = whisperx.align([{"start": seg["start"], "end": seg["end"], "text": seg["text"]}], model, meta, audio, DEVICE)
+	words = [w for s in res["segments"] for w in s.get("words", [])]
+	return {**seg, "words": _clean_segments([{"words": words}])[0]["words"], "stale": False}
+
+
+def _asr(name: str, language: Optional[str], hint: str):
+	"""Cached ASR model for re-transcribing single lines."""
+	key = (name, language, hint)
+	if _cache["asr"][0] != key:
+		_cache["asr"] = (None, None)
+		if DEVICE == "cuda":
+			torch.cuda.empty_cache()
+		if "parakeet" in name:
+			from .models import load_parakeet_model
+			model = load_parakeet_model(name, DEVICE)
+		else:
+			model = whisperx.load_model(name, DEVICE, compute_type="float16" if DEVICE == "cuda" else "int8",
+										language=language, download_root=str(MODELS_DIR / "whisperx"),
+										asr_options={"hotwords": hint or None, "initial_prompt": hint or None})
+		_cache["asr"] = (key, model)
+	return _cache["asr"][1]
+
+
+# ---------- export ----------
+
+def _ass_time(t: float) -> str:
+	cs = int(round(t * 100))
+	return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def export(project: dict, fmt: str, speakers: bool = False, max_len: int = 42) -> str:
+	"""Render the project's segments as srt, vtt, ass, txt or json."""
+	segs = [s for s in project["segments"] if s["text"].strip() and s["end"] > s["start"]]
+	if fmt == "json":
+		return json.dumps({"language": project["language"], "segments": segs}, ensure_ascii=False, indent=2)
+	if fmt == "txt":
+		return "\n\n".join(
+			f"[{float_to_time_str(s['start'])} - {float_to_time_str(s['end'])}] "
+			+ (f"{s['speaker']}: " if speakers and s.get("speaker") else "") + s["text"] for s in segs)
+	labelled = [{**s, "text": (f"[{s['speaker']}] " if speakers and s.get("speaker") else "") + " ".join(s["text"].split())}
+				for s in segs]
+	subs = alignments2subtitles(labelled, max_line_length=max_len)
+	if fmt == "srt":
+		return "".join(f"{s['number']}\n{s['start']} --> {s['end']}\n{s['text']}\n\n" for s in subs)
+	if fmt == "vtt":
+		return "WEBVTT\n\n" + "".join(
+			f"{s['start'].replace(',', '.')} --> {s['end'].replace(',', '.')}\n{s['text']}\n\n" for s in subs)
+	if fmt == "ass":
+		head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 2\n\n[V4+ Styles]\n"
+				"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+				"Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+				"MarginR, MarginV, Encoding\nStyle: Default,Arial,56,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,"
+				"100,100,0,0,1,3,1,2,80,80,60,1\n\n[Events]\n"
+				"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+		return head + "".join(
+			f"Dialogue: 0,{_ass_time(s['start'])},{_ass_time(s['end'])},Default,,0,0,0,,"
+			+ s2["text"].replace("{", "(").replace("}", ")").replace("\n", "\\N") + "\n"
+			for s, s2 in zip(labelled, subs))
+	raise HTTPException(400, f"Unknown format {fmt}")
+
+
+# ---------- routes ----------
+
+def attach(app: FastAPI, align_langs: list[str]) -> None:
+	"""Mount the editor page and its API on Gradio's FastAPI app."""
+	global ALIGN_LANGS
+	ALIGN_LANGS = align_langs
+
+	@app.get("/editor")
+	def page():
+		return FileResponse(PAGE, media_type="text/html")
+
+	@app.get("/editor/api/projects")
+	def projects():
+		return list_projects()
+
+	@app.get("/editor/api/glossary")
+	def get_glossary():
+		return read_glossary()
+
+	@app.put("/editor/api/glossary")
+	def put_glossary(items: list = Body(...)):
+		clean = [{"from": str(g.get("from", "")), "to": str(g.get("to", ""))} for g in items if str(g.get("from", "")).strip()]
+		GLOSSARY.write_text(json.dumps(clean, ensure_ascii=False, indent=1), encoding="utf-8")
+		return {"ok": True}
+
+	@app.get("/editor/api/p/{pid}")
+	def get_project(pid: str):
+		p = _load(pid)
+		return {k: p[k] for k in ("id", "name", "has_video", "language", "duration", "segments", "updated")} | {
+			"align_langs": ALIGN_LANGS, "has_parakeet": HAS_NEMO}
+
+	@app.put("/editor/api/p/{pid}")
+	def put_project(pid: str, body: dict = Body(...)):
+		p = _load(pid)
+		if not isinstance(body.get("segments"), list):
+			raise HTTPException(400, "segments must be a list")
+		p["segments"] = _clean_segments(body["segments"])
+		if body.get("language") in ALIGN_LANGS:
+			p["language"] = body["language"]
+		_save(p)
+		return {"updated": p["updated"]}
+
+	@app.get("/editor/api/p/{pid}/media")
+	def media(pid: str):
+		return FileResponse(_load(pid)["preview"])  # supports Range requests, so seeking works
+
+	@app.get("/editor/api/p/{pid}/peaks")
+	def peaks(pid: str):
+		return FileResponse(_dir(pid) / "peaks.json")
+
+	@app.post("/editor/api/p/{pid}/align")
+	def align(pid: str, body: dict = Body(...)):
+		p = _load(pid)
+		language = body.get("language") if body.get("language") in ALIGN_LANGS else p["language"]
+		with _gpu_lock:
+			audio = _audio(p)
+			return [_align_one(s, audio, language) for s in _clean_segments(body.get("segments", []))]
+
+	@app.post("/editor/api/p/{pid}/transcribe")
+	def transcribe(pid: str, body: dict = Body(...)):
+		p = _load(pid)
+		start, end = float(body["start"]), float(body["end"])
+		if not 0 <= start < end:
+			raise HTTPException(400, "Invalid time range")
+		with _gpu_lock:
+			clip = _audio(p)[int(start * SAMPLE_RATE): int(end * SAMPLE_RATE)]
+			model = _asr(str(body.get("model", "large-v3")), p["language"], glossary_hint())
+			if hasattr(model, "_transcribe_segments"):  # Parakeet
+				text = model._transcribe_segments([clip], None)[0]
+			else:
+				text = " ".join(s["text"].strip() for s in model.transcribe(clip, batch_size=1, language=p["language"])["segments"])
+		return {"text": text.strip()}
+
+	@app.post("/editor/api/p/{pid}/diarize")
+	def diarize(pid: str, body: dict = Body(default={})):
+		p = _load(pid)
+		token = os.environ.get("HF_TOKEN")
+		if not token:
+			raise HTTPException(400, "Speaker detection needs a Hugging Face token: accept the terms of "
+									 "pyannote/speaker-diarization-3.1 on huggingface.co, then start the app with HF_TOKEN set.")
+		from whisperx.diarize import DiarizationPipeline
+		with _gpu_lock:
+			pipe = DiarizationPipeline(use_auth_token=token, device=DEVICE)
+			turns = pipe(_audio(p), min_speakers=body.get("min_speakers"), max_speakers=body.get("max_speakers"))
+			del pipe
+		segs = _clean_segments(body.get("segments", p["segments"]))
+		result = whisperx.assign_word_speakers(turns, {"segments": [dict(s) for s in segs]})
+		return _clean_segments(result["segments"])
+
+	@app.get("/editor/api/p/{pid}/export")
+	def export_file(pid: str, fmt: str = "srt", speakers: bool = False, max_len: int = 42):
+		p = _load(pid)
+		name = Path(p["name"]).stem + "." + fmt
+		return Response(export(p, fmt, speakers, max(10, min(max_len, 200))), media_type="text/plain; charset=utf-8",
+						headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+	@app.post("/editor/api/p/{pid}/burn")
+	def burn(pid: str, speakers: bool = False, max_len: int = 42):
+		p, folder = _load(pid), _dir(pid)
+		if not p["has_video"]:
+			raise HTTPException(400, "This project has no video to burn subtitles into")
+		(folder / "burn.ass").write_text(export(p, "ass", speakers, max_len), encoding="utf-8")
+		out = folder / (Path(p["name"]).stem + "_subtitled.mp4")
+		# relative filter path + cwd avoids escaping the project path inside the ffmpeg filter syntax
+		r = subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", p["media"], "-vf", "ass=burn.ass",
+							"-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", out.name],
+						   cwd=folder, capture_output=True, text=True)
+		if r.returncode:
+			raise HTTPException(500, r.stderr[-500:])
+		return FileResponse(out, filename=out.name)
