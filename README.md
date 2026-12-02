@@ -1,1 +1,186 @@
-# caption-obvious
+# Caption Obvious
+
+![Caption Obvious logo: a speech bubble with subtitle lines](docs/logo.svg)
+
+A browser-based tool to transcribe audio and video files and to correct
+the subtitles while the video plays. It runs
+[WhisperX](https://github.com/m-bain/whisperX) (Whisper models with
+word-level timestamps) and NVIDIA's
+[Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+behind a [Gradio](https://www.gradio.app/) interface, and adds a
+subtitle editor page with a waveform, keyboard shortcuts, quality checks
+and per-line re-transcription.
+
+It is a Python package (`caption_obvious`) that runs from a
+[pixi](https://pixi.sh) environment, so Python, PyTorch (CUDA 12.8),
+NeMo and ffmpeg are installed for you. The transcription interface
+started as a fork of
+[whisper-gui](https://github.com/Pikurrot/whisper-gui) (MIT, see
+`LICENSE`).
+
+## Requirements
+
+- One of:
+  - Linux x86-64
+  - Windows 10/11 x64
+  - macOS on Apple Silicon (M1 or later)
+- [pixi](https://pixi.sh/latest/#installation). On Linux and macOS:
+
+  ```bash
+  curl -fsSL https://pixi.sh/install.sh | sh
+  ```
+
+  On Windows (PowerShell):
+
+  ```powershell
+  powershell -ExecutionPolicy ByPass -c "irm -useb https://pixi.sh/install.ps1 | iex"
+  ```
+
+- An NVIDIA GPU with a recent driver is strongly recommended on Linux and
+  Windows. Everything runs on CPU too, but much more slowly.
+- Disk space: about 11 GB for the environment, plus about 3 GB for the
+  default models (more for larger Whisper models).
+- Optional, for speaker detection: a Hugging Face token (`HF_TOKEN`) with
+  the terms of `pyannote/speaker-diarization-3.1` accepted.
+
+## Starting the app
+
+From the repository root:
+
+```bash
+pixi run start
+```
+
+The first run installs the environment, which takes a while. When
+`Running on local URL: http://127.0.0.1:7860` appears, open that address
+in a browser. Add `--autolaunch` to open it automatically:
+
+```bash
+pixi run start --autolaunch
+```
+
+Other tasks:
+
+| Command          | What it does                                        |
+| ---------------- | --------------------------------------------------- |
+| `pixi run share` | Also creates a public Gradio link (local paths off) |
+| `pixi run test`  | Runs the subtitle import/export checks              |
+| `pixi shell`     | Opens a shell where `caption-obvious` is available  |
+
+With speaker detection (Linux, macOS):
+
+```bash
+HF_TOKEN=hf_your_token pixi run start
+```
+
+On Windows (PowerShell):
+
+```powershell
+$env:HF_TOKEN = "hf_your_token"; pixi run start
+```
+
+### Platform notes
+
+| Platform | GPU                    | Parakeet          |
+| -------- | ---------------------- | ----------------- |
+| Linux    | NVIDIA (CUDA 12.8)     | Yes               |
+| Windows  | NVIDIA (CUDA 12.8)     | No, use WSL       |
+| macOS    | None: runs on the CPU  | Yes (CPU)         |
+
+- **macOS**: faster-whisper has no Apple GPU (Metal) support, so
+  transcription runs on the CPU, where smaller models (`small`, `base`)
+  with `int8` are much faster than `large-v3`. On a Mac, *Option* replaces *Alt* and *Cmd* replaces
+  *Ctrl* in the editor shortcuts.
+- **Windows**: NVIDIA NeMo, which Parakeet needs, does not support
+  native Windows, so Parakeet is hidden there. Everything else works.
+  To use Parakeet, run the app in WSL (Ubuntu) and follow the Linux
+  steps.
+- Linux is tested end to end. The macOS and Windows environments
+  resolve and install the right builds, but have not yet been run on
+  real machines.
+
+### Models
+
+Models are not part of the package. At startup the app downloads, in the
+background, the ones it needs by default: Whisper `base`, Parakeet TDT
+0.6B v3 and the English word-alignment model. The interface is usable
+right away; models already downloaded are only checked. Anything else
+(other Whisper sizes, other languages' alignment models) downloads the
+first time it is used.
+
+Choose what to fetch at startup with `--download`, or turn it off:
+
+```bash
+pixi run start --download large-v3,nvidia/parakeet-tdt-0.6b-v3,align:en,align:fr
+pixi run start --download none
+```
+
+Models are stored in `~/.cache/caption-obvious/models`
+(`%USERPROFILE%\.cache\caption-obvious\models` on Windows), and Parakeet
+in the standard Hugging Face cache (`~/.cache/huggingface`). Set
+`CAPTION_OBVIOUS_MODELS` to use another folder, e.g. a shared disk.
+
+### Data
+
+The app keeps its own data in the folder it is started from:
+`outputs/` (transcriptions and editor projects) and `configs/`
+(settings and the glossary). The pixi tasks always start it from the
+repository root.
+
+## Using it
+
+1. **Transcribe** in the *Faster Whisper* tab (Whisper models via
+   WhisperX) or the *Custom model* tab (Hugging Face Whisper models, or
+   `nvidia/parakeet-tdt-0.6b-v3`). Pick a file, optionally a language
+   under *Advanced options*, and click *Start Transcription*.
+2. Click **Review in editor** to open the result in the subtitle editor.
+3. Or open the **Subtitle editor** tab to edit any video or audio file
+   with an existing `.srt`, `.vtt` or `timestamps.json`. Large videos can
+   be opened by their path on disk instead of being uploaded.
+
+In the editor, press `?` for the keyboard shortcuts. The main ones:
+
+| Keys                  | Action                                    |
+| --------------------- | ----------------------------------------- |
+| `Ctrl`+`Space`        | Play / pause                              |
+| `Alt`+`I` / `Alt`+`O` | Set line start / end to the playhead      |
+| `Alt`+`←` / `→`       | Move start by 0.1 s (`Shift` for the end) |
+| `Ctrl`+`Enter`        | Split the line at the cursor              |
+| `Alt`+`M`             | Merge with the next line                  |
+| `Alt`+`N`             | Jump to the next line with an issue       |
+| `Ctrl`+`Z`            | Undo                                      |
+
+## Input and output
+
+- **Input**: audio (`.mp3`, `.wav`, `.m4a`, `.flac`, ...) or video
+  (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, ...). Formats the browser
+  cannot play get a preview copy automatically in the editor.
+- **Transcription output** (in `outputs/<date>/<n>/`):
+  `transcription.txt` and `timestamps.json` or `timestamps.srt`.
+- **Editor projects** are saved in `outputs/editor/<id>/` and keep
+  word-level timestamps. Uploaded files are copied into the project;
+  files opened by path are used where they are. Projects export to SRT,
+  VTT, ASS, TXT or JSON, or to an MP4 with the subtitles burned in.
+
+## How it works
+
+All code is in `src/caption_obvious/`:
+
+- `app.py` builds the Gradio interface and runs the transcription:
+  voice activity detection, transcription (WhisperX, a Hugging Face
+  Whisper model or Parakeet via NeMo), then word alignment with a
+  wav2vec2 model per language.
+- `models.py` holds the custom Whisper and Parakeet backends, which
+  share the same segment-based pipeline.
+- `editor.py` adds the editor's routes to Gradio's web server: project
+  storage, media streaming, waveform data, per-line re-alignment and
+  re-transcription, speaker detection, export and burn-in (ffmpeg with
+  libass).
+- `static/editor.html` is the editor page, plain JavaScript with no
+  dependencies. Edits save automatically; if the server is unreachable
+  they are kept in the browser until it is back.
+- `config.py` stores settings and loads the interface translations
+  (`lang.json`); `utils.py` holds audio loading and subtitle helpers.
+
+Parakeet has no language detection, so choose the language for correct
+alignment. Parakeet itself is licensed CC BY 4.0.

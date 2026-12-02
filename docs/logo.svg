@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" role="img" aria-labelledby="t">
+  <title id="t">Caption Obvious</title>
+  <rect width="640" height="160" rx="24" fill="#111418"/>
+  <!-- speech bubble -->
+  <path d="M40 34h120a18 18 0 0 1 18 18v52a18 18 0 0 1-18 18H86l-22 20v-20H40a18 18 0 0 1-18-18V52a18 18 0 0 1 18-18z" fill="#f97316"/>
+  <!-- subtitle lines, one being "corrected" -->
+  <rect x="42" y="58" width="96" height="10" rx="5" fill="#111418"/>
+  <rect x="42" y="78" width="62" height="10" rx="5" fill="#111418"/>
+  <rect x="112" y="78" width="28" height="10" rx="5" fill="#fde047" stroke="#111418" stroke-width="2"/>
+  <!-- "obviously" raised eyebrow -->
+  <path d="M150 50q8-8 16-2" stroke="#111418" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <text x="206" y="88" font-family="system-ui, Segoe UI, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" fill="#e6e9ee">Caption <tspan fill="#f97316">Obvious</tspan></text>
+  <text x="208" y="122" font-family="system-ui, Segoe UI, Helvetica, Arial, sans-serif" font-size="19" fill="#8a94a3">It says what everyone said. Then you fix it.</text>
+</svg>
