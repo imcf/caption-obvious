@@ -131,6 +131,16 @@ The app keeps its own data in the folder it is started from:
 (settings and the glossary). The pixi tasks always start it from the
 repository root.
 
+To share the glossary, and so the corrections everyone teaches the app,
+point `CAPTION_OBVIOUS_GLOSSARY` at one file on a shared disk or synced
+folder, on every computer:
+
+```bash
+CAPTION_OBVIOUS_GLOSSARY=/mnt/team/caption-obvious/glossary.json pixi run start
+```
+
+The Settings tab shows which glossary file is in use.
+
 ## Using it
 
 1. In **Transcribe**, drop one or more audio or video files, or open
@@ -143,7 +153,8 @@ repository root.
 3. Leave **language** on *Detect automatically* or pick one, then click
    *Transcribe*.
 
-Each file gets its own result card with an *Open in editor* button, and
+The transcript appears line by line while the model works. Each file
+then gets its own result card with an *Open in editor* button, and
 its files are saved in `outputs/<date>/<n>/`. In a batch, a file that
 fails is reported and the others still run. The app remembers your last
 model, language and output formats.
@@ -172,7 +183,10 @@ Things it does for you:
   precision automatically.
 
 The **Projects** tab lists your recent editor projects and opens any
-video with an existing `.srt`, `.vtt` or `.json` file.
+video with an existing `.srt`, `.vtt` or `.json` file. It also searches
+every project for a word or name (each result opens the editor on that
+line), and exports several projects at once into one zip, optionally
+with burned-in videos.
 
 ### Subtitle editor
 
@@ -186,6 +200,25 @@ Every change saves itself within a second (the status next to the title
 says *Saved*), and each project reopens on the line and at the moment
 where you left it.
 
+It also learns from you:
+
+- When you correct a word or a few words, it offers to fix the same
+  mistake in the other lines, and to add it to the glossary. Glossary
+  terms are hint words for every later transcription (Whisper and
+  Parakeet) and can be applied to any project.
+- `Alt`+`U` goes through the uncertain words one by one: it plays the
+  word and selects it, so you type the fix or press `Alt`+`U` again to
+  accept it.
+
+Other tools in the *More* menu (or `Ctrl`+`K`):
+
+- *Rename a speaker everywhere*: give detected speakers real names, also
+  offered when you rename one line. Exports include them when *Include
+  speaker names* is on.
+- *Snap timings to shot changes*: finds the cuts in the video (shown as
+  yellow dashes on the waveform) and moves line edges within half a
+  second of a cut onto it, as subtitlers do.
+
 The main shortcuts:
 
 | Keys                  | Action                                    |
@@ -197,6 +230,7 @@ The main shortcuts:
 | `Ctrl`+`Enter`        | Split the line at the cursor              |
 | `Alt`+`M`             | Merge with the next line                  |
 | `Alt`+`N`             | Jump to the next line with an issue       |
+| `Alt`+`U`             | Next uncertain word (again: accept it)    |
 | `Ctrl`+`Z`            | Undo                                      |
 
 ## Input and output
