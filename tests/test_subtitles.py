@@ -3,7 +3,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from caption_obvious.editor import _clean_segments, _time, export, import_subtitles, remove_fillers, resegment
+from caption_obvious.editor import _clean_segments, _time, export, import_subtitles, remove_fillers, resegment, snap_to_shots
 
 project = {"language": "es", "segments": _clean_segments([
 	{"start": 1, "end": 2.5, "text": "Hola qué tal", "speaker": "SPEAKER_00",
@@ -57,5 +57,14 @@ assert clean("Mmm. Uhh.") == []
 s = remove_fillers([seg("Um so")])[0]
 assert s["start"] == 1 and [w["word"] for w in s["words"]] == ["So"], s
 assert remove_fillers([{"start": 0, "end": 2, "text": "uh hello", "words": []}])[0]["text"] == "hello"
+
+# snap_to_shots: starts move onto nearby cuts, ends to 2 frames before them, neighbours never overlap
+lines = [{"start": 1.0, "end": 3.7, "text": "a", "words": []}, {"start": 4.2, "end": 6.0, "text": "b", "words": []},
+		 {"start": 6.1, "end": 8.0, "text": "c", "words": []}, {"start": 20.0, "end": 22.0, "text": "d", "words": []}]
+snapped, changed = snap_to_shots(lines, [1.3, 4.0, 6.05, 30.0])
+assert [(x["start"], x["end"]) for x in snapped] == [(1.3, 3.92), (4.0, 5.97), (6.05, 8.0), (20.0, 22.0)], snapped
+assert changed == 3 and lines[0]["start"] == 1.0, "input must not change"
+assert all(b["start"] - a["end"] >= 0.079 for a, b in zip(snapped, snapped[1:]))
+assert snap_to_shots([{"start": 1.0, "end": 1.3, "text": "x", "words": []}], [1.2])[1] == 0  # too short to move
 
 print("ok")

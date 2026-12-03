@@ -5,6 +5,7 @@ A project is a folder in outputs/editor/<id>/ holding project.json (segments
 with word timestamps, the source of truth), peaks.json (waveform) and, when
 the browser cannot play the source, a preview.mp4/m4a copy.
 """
+import bisect
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import subprocess
 import threading
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -29,7 +31,8 @@ from .models import HAS_NEMO, cuda_usable, load_align_model
 from .utils import alignments2subtitles, float_to_time_str, srt_to_rows
 
 PROJECTS = Path("outputs") / "editor"
-GLOSSARY = Path("configs") / "glossary.json"
+# set CAPTION_OBVIOUS_GLOSSARY to a shared file (network drive, synced folder) to share corrections
+GLOSSARY = Path(os.environ.get("CAPTION_OBVIOUS_GLOSSARY") or Path("configs") / "glossary.json")
 PAGE = Path(__file__).resolve().parent / "static" / "editor.html"
 PEAKS_PER_SEC = 50
 SAMPLE_RATE = 16000
@@ -316,6 +319,138 @@ def resegment(segments: list[dict], max_chars: int = 84, max_dur: float = 7.0) -
 	return out
 
 
+# ---------- shot changes ----------
+
+SHOT_WINDOW = 0.5  # 12 frames at 25 fps: a line edge this close to a cut snaps to it
+GAP = 0.08  # 2 frames between lines, as in resegment
+MIN_DUR = 0.5
+
+
+def detect_shots(media: str, threshold: float = 0.35) -> list[float]:
+	"""Times (s) of shot changes in a video, from ffmpeg's scene score on small copies of the frames.
+
+	Parameters:
+		media (str): Video file.
+		threshold (float): Scene score (0-1) above which a frame starts a new shot.
+
+	Returns:
+		list[float]: Shot change times, ascending.
+	"""
+	r = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-i", media, "-an", "-sn", "-vf",
+						f"scale=160:-2,select='gt(scene,{threshold})',showinfo", "-f", "null", "-"],
+					   capture_output=True, text=True)
+	if r.returncode:
+		raise HTTPException(500, "Shot detection failed: " + r.stderr[-300:])
+	return sorted(round(float(t), 3) for t in re.findall(r"pts_time:([\d.]+)", r.stderr))
+
+
+def _nearest(shots: list[float], t: float) -> Optional[float]:
+	"""The shot change closest to t, or None."""
+	k = bisect.bisect_left(shots, t)
+	near = [shots[j] for j in (k - 1, k) if 0 <= j < len(shots)]
+	return min(near, key=lambda c: abs(c - t)) if near else None
+
+
+def snap_to_shots(segments: list[dict], shots: list[float]) -> tuple[list[dict], int]:
+	"""Move line edges near a shot change onto it, as subtitlers do: a start onto the cut, an end to 2 frames
+	before it. Lines keep at least 0.5 s and a 2-frame gap to their neighbours.
+
+	Parameters:
+		segments (list[dict]): Lines in time order.
+		shots (list[float]): Shot change times, ascending.
+
+	Returns:
+		tuple[list[dict], int]: New lines, and how many of them changed.
+	"""
+	out = [dict(s) for s in segments]
+	for s in out:  # starts first, so ends can respect the next line's new start
+		c = _nearest(shots, s["start"])
+		if c is not None and abs(c - s["start"]) <= SHOT_WINDOW and s["end"] - c >= MIN_DUR:
+			s["start"] = c
+	for i, s in enumerate(out):
+		c = _nearest(shots, s["end"])
+		limit = out[i + 1]["start"] - GAP if i + 1 < len(out) else float("inf")
+		if c is not None and abs(c - s["end"]) <= SHOT_WINDOW and MIN_DUR <= c - GAP - s["start"] and c - GAP <= limit:
+			s["end"] = round(c - GAP, 3)
+	for i in range(1, len(out)):  # a start moved back onto a cut may now overlap the previous line
+		a, b = out[i - 1], out[i]
+		if a["end"] > b["start"] - GAP:
+			if b["start"] - GAP - a["start"] >= MIN_DUR:
+				a["end"] = round(b["start"] - GAP, 3)
+			else:
+				b["start"] = segments[i]["start"]
+	changed = sum(1 for a, b in zip(segments, out) if (a["start"], a["end"]) != (b["start"], b["end"]))
+	return out, changed
+
+
+# ---------- search and batch export ----------
+
+def search_projects(query: str, limit: int = 200) -> list[dict]:
+	"""Lines containing query (case-insensitive) in every project, most recently edited projects first."""
+	q = query.strip().casefold()
+	if not q:
+		return []
+	hits = []
+	for f in PROJECTS.glob("*/project.json"):
+		try:
+			p = json.loads(f.read_text(encoding="utf-8"))
+		except (OSError, ValueError):
+			continue
+		hits += [{"id": p["id"], "name": p["name"], "updated": p.get("updated", 0), "line": i, "start": s["start"],
+				  "text": s["text"]} for i, s in enumerate(p.get("segments", [])) if q in s["text"].casefold()]
+	return sorted(hits, key=lambda h: (-h["updated"], h["line"]))[:limit]
+
+
+def burn_file(pid: str, speakers: bool = False, max_len: int = 42) -> Path:
+	"""Render the project's video with its subtitles burned in (ffmpeg + libass); returns the MP4."""
+	p, folder = _load(pid), _dir(pid)
+	if not p["has_video"]:
+		raise HTTPException(400, "This project has no video to burn subtitles into")
+	(folder / "burn.ass").write_text(export(p, "ass", speakers, max_len), encoding="utf-8")
+	out = folder / (Path(p["name"]).stem + "_subtitled.mp4")
+	# relative filter path + cwd avoids escaping the project path inside the ffmpeg filter syntax
+	r = subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", p["media"], "-vf", "ass=burn.ass",
+						"-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", out.name],
+					   cwd=folder, capture_output=True, text=True)
+	if r.returncode:
+		raise HTTPException(500, r.stderr[-500:])
+	return out
+
+
+def export_many(pids: list[str], formats: list[str], speakers: bool = False, max_len: int = 42,
+				burn: bool = False) -> Path:
+	"""Export several projects into one zip (subtitle files, and burned-in videos when asked).
+
+	Parameters:
+		pids (list[str]): Project ids.
+		formats (list[str]): Any of srt, vtt, ass, txt, json.
+		speakers (bool): Prefix lines with speaker names.
+		max_len (int): Characters per subtitle line.
+		burn (bool): Also add an MP4 with burned-in subtitles for each video project.
+
+	Returns:
+		Path: The zip, in outputs/exports.
+	"""
+	folder = Path("outputs") / "exports"
+	folder.mkdir(parents=True, exist_ok=True)
+	path = folder / time.strftime("subtitles-%Y%m%d-%H%M%S.zip")
+	used: set[str] = set()
+	with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+		for pid in pids:
+			p = _load(pid)
+			stem = base = Path(p["name"]).stem
+			n = 1
+			while stem in used:  # two projects of files with the same name
+				n += 1
+				stem = f"{base}_{n}"
+			used.add(stem)
+			for fmt in formats:
+				z.writestr(f"{stem}.{fmt}", export(p, fmt, speakers, max_len))
+			if burn and p["has_video"]:
+				z.write(burn_file(pid, speakers, max_len), f"{stem}_subtitled.mp4", compress_type=zipfile.ZIP_STORED)
+	return path
+
+
 # ---------- glossary ----------
 
 def read_glossary() -> list[dict]:
@@ -325,9 +460,34 @@ def read_glossary() -> list[dict]:
 		return []
 
 
-def glossary_hint() -> str:
-	"""Glossary target terms as comma-separated hint words (Whisper and Parakeet)."""
-	return ", ".join(dict.fromkeys(g["to"] for g in read_glossary() if g.get("to")))
+def write_glossary(items: list[dict]) -> list[dict]:
+	"""Save the glossary atomically (a shared file is never seen half-written) and return what was saved."""
+	clean = [{"from": str(g.get("from", "")).strip(), "to": str(g.get("to", "")).strip()}
+			 for g in items if str(g.get("from", "")).strip()]
+	GLOSSARY.parent.mkdir(parents=True, exist_ok=True)
+	tmp = GLOSSARY.with_name(f".{GLOSSARY.name}.{uuid.uuid4().hex}.tmp")
+	tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=1), encoding="utf-8")
+	os.replace(tmp, GLOSSARY)
+	return clean
+
+
+def add_glossary_term(heard: str, correct: str) -> list[dict]:
+	"""Add or update one correction, re-reading the file first so terms others added meanwhile are kept.
+
+	shortcut: read-modify-write without a file lock; two people adding in the same instant can lose one
+	term. Fine for a team glossary; use a lock file if it ever gets busy.
+	"""
+	items = [g for g in read_glossary() if g.get("from", "").strip().lower() != heard.strip().lower()]
+	return write_glossary(items + [{"from": heard, "to": correct}])
+
+
+def glossary_hint(limit: int = 40) -> str:
+	"""Glossary target terms as comma-separated hint words (Whisper and Parakeet), the newest first.
+
+	Capped because Whisper's prompt holds about 220 tokens; Parakeet would take more.
+	"""
+	terms = list(dict.fromkeys(g["to"] for g in reversed(read_glossary()) if g.get("to")))
+	return ", ".join(terms[:limit])
 
 
 # ---------- models ----------
@@ -425,9 +585,15 @@ def attach(app: FastAPI) -> None:
 
 	@app.put("/editor/api/glossary")
 	def put_glossary(items: list = Body(...)):
-		clean = [{"from": str(g.get("from", "")), "to": str(g.get("to", ""))} for g in items if str(g.get("from", "")).strip()]
-		GLOSSARY.write_text(json.dumps(clean, ensure_ascii=False, indent=1), encoding="utf-8")
+		write_glossary(items)
 		return {"ok": True}
+
+	@app.post("/editor/api/glossary/add")
+	def add_glossary(body: dict = Body(...)):
+		heard, correct = str(body.get("from", "")).strip(), str(body.get("to", "")).strip()
+		if not heard or not correct:
+			raise HTTPException(400, "Both the heard and the correct spelling are needed")
+		return add_glossary_term(heard, correct)
 
 	@app.get("/editor/api/p/{pid}")
 	def get_project(pid: str):
@@ -511,15 +677,21 @@ def attach(app: FastAPI) -> None:
 
 	@app.post("/editor/api/p/{pid}/burn")
 	def burn(pid: str, speakers: bool = False, max_len: int = 42):
-		p, folder = _load(pid), _dir(pid)
-		if not p["has_video"]:
-			raise HTTPException(400, "This project has no video to burn subtitles into")
-		(folder / "burn.ass").write_text(export(p, "ass", speakers, max_len), encoding="utf-8")
-		out = folder / (Path(p["name"]).stem + "_subtitled.mp4")
-		# relative filter path + cwd avoids escaping the project path inside the ffmpeg filter syntax
-		r = subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", p["media"], "-vf", "ass=burn.ass",
-							"-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", out.name],
-						   cwd=folder, capture_output=True, text=True)
-		if r.returncode:
-			raise HTTPException(500, r.stderr[-500:])
+		out = burn_file(pid, speakers, max_len)
 		return FileResponse(out, filename=out.name)
+
+	@app.get("/editor/api/p/{pid}/shots")
+	def shots_cached(pid: str):
+		f = _dir(pid) / "shots.json"
+		return json.loads(f.read_text()) if f.exists() else []
+
+	@app.post("/editor/api/p/{pid}/shots")
+	def shots_snap(pid: str, body: dict = Body(...)):
+		p, f = _load(pid), _dir(pid) / "shots.json"
+		if not p["has_video"]:
+			raise HTTPException(400, "This project has no video, so no shot changes")
+		if not f.exists():
+			f.write_text(json.dumps(detect_shots(p["media"])))
+		shots = json.loads(f.read_text())
+		segments, changed = snap_to_shots(_clean_segments(body.get("segments", [])), shots)
+		return {"shots": shots, "segments": segments, "changed": changed}
