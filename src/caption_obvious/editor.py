@@ -23,7 +23,7 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 
 from .config import MODELS_DIR
-from .models import HAS_NEMO, load_align_model
+from .models import HAS_NEMO, cuda_usable, load_align_model
 from .utils import alignments2subtitles, float_to_time_str, srt_to_rows
 
 PROJECTS = Path("outputs") / "editor"
@@ -37,7 +37,7 @@ ALIGN_LANGS = ["en", "fr", "de", "es", "it", "ja", "zh", "nl", "uk", "pt", "ar",
 ALLOW_LOCAL_PATHS = True  # main.py turns this off for --share
 PLAYABLE_EXT = {".mp4", ".m4v", ".webm", ".mov", ".mp3", ".wav", ".m4a", ".ogg", ".oga", ".flac", ".opus"}
 PLAYABLE_VCODECS = {"h264", "vp8", "vp9", "av1"}
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = "cuda" if cuda_usable() else "cpu"
 # absolute, because burn() runs ffmpeg from inside the project folder (relative PATH entries would break)
 FFMPEG = os.path.abspath(shutil.which("ffmpeg") or "ffmpeg")
 

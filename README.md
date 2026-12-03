@@ -64,7 +64,7 @@ Other tasks:
 | Command          | What it does                                        |
 | ---------------- | --------------------------------------------------- |
 | `pixi run share` | Also creates a public Gradio link (local paths off) |
-| `pixi run test`  | Runs the subtitle import/export checks              |
+| `pixi run test`  | Runs the subtitle and memory-fallback checks        |
 | `pixi shell`     | Opens a shell where `caption-obvious` is available  |
 
 With speaker detection (Linux, macOS):
@@ -152,8 +152,14 @@ Things it does for you:
 - Long sentences are split into subtitle-sized lines (two lines of 42
   characters, at most 7 s), using the word timings, and each line stays
   on screen into the following pause. Turn this off under *Advanced*.
-- If the GPU runs out of memory, the app frees its models and retries
+- Before each file it checks how much GPU memory is free (other apps
+  may hold some) and lowers the batch size, or uses the CPU, to fit.
+  If the GPU still runs out of memory, it frees its models and retries
   with a smaller batch, then on the CPU, and says so on the result card.
+  GPUs older than the RTX 20 series are not supported by the bundled
+  PyTorch, so the app uses the CPU on them.
+- *Hint words* under *Advanced* (names and terms, comma-separated, filled
+  from the editor's glossary) are used by Whisper and Parakeet alike.
 - Everything runs on a CPU too; the settings switch to CPU-friendly
   precision automatically.
 

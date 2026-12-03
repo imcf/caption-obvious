@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import editor as editor_api
 from .config import LANG, LANG_DICT, MODELS_DIR, MSG, read_config_value, write_config_value
-from .models import (DEFAULT_DOWNLOADS, HAS_NEMO, LANG_CODES, PARAKEET, download_models, load_align_model,
+from .models import (DEFAULT_DOWNLOADS, HAS_NEMO, cuda_usable, LANG_CODES, PARAKEET, download_models, load_align_model,
 					 load_custom_model, load_parakeet_model)
 from .utils import create_save_folder, format_alignments, list_models
 
@@ -45,6 +45,11 @@ def detect_hardware() -> dict:
 	"""
 	GPU name/memory and the defaults that suit it (model, batch size, keep models loaded).
 	"""
+	if torch.cuda.is_available() and not cuda_usable():
+		name = torch.cuda.get_device_name(0)
+		print(f"{name} is too old for this PyTorch build (needs Volta / RTX 20xx or newer), using the CPU", flush=True)
+		return {"device": "cpu", "label": f"{name} unsupported · CPU", "vram": 0,
+				"model": "base", "batch": 4, "keep_loaded": True}
 	if torch.cuda.is_available():
 		props = torch.cuda.get_device_properties(0)
 		vram = props.total_memory / 1024 ** 3
@@ -236,12 +241,56 @@ def _transcribe_one(media: str, model: str, language: str, hint: str, device: st
 			"duration": duration, "time_asr": time_asr, "time_align": time.time() - t0, "notes": notes}
 
 
+# shortcut: rough GPU memory (GB) per model incl. runtime overhead, measured loosely;
+# the out-of-memory fallback below catches what these miss. Unknown (Hugging Face) models count as large.
+MODEL_GB = {"tiny": 0.3, "base": 0.4, "small": 1.0, "medium": 2.2, "large-v3-turbo": 2.0, "turbo": 2.0,
+			PARAKEET: 2.8}
+ALIGN_GB, ITEM_GB, MARGIN_GB = 1.3, 0.2, 0.5
+
+
+def fit_batch(model: str, batch_size: int, free_gb: float) -> int:
+	"""Largest batch size up to batch_size whose estimate fits in free_gb, or 0 if not even 1 fits.
+
+	Parameters:
+		model (str): Model name or Hugging Face id.
+		batch_size (int): The batch size asked for.
+		free_gb (float): GPU memory available, in GB.
+
+	Returns:
+		int: Batch size to use, 0 meaning "use the CPU".
+	"""
+	fixed = MODEL_GB.get(model, 3.6) + ALIGN_GB + MARGIN_GB
+	return max(0, min(batch_size, int((free_gb - fixed) / ITEM_GB)))
+
+
+def _plan_gpu(model: str, batch_size: int) -> tuple[str, int, str]:
+	"""Device, batch size and a note, from the GPU memory free right now (other apps may hold some)."""
+	free = torch.cuda.mem_get_info()[0] / 1024 ** 3
+	if g_model is not None and g_model_key[:2] == (model, "cuda"):  # already loaded: its memory is ours to use
+		free += MODEL_GB.get(model, 3.6)
+	if g_align is not None:
+		free += ALIGN_GB
+	fit = fit_batch(model, batch_size, free)
+	if fit < batch_size:  # our own loaded models may be what is in the way: free them and look again
+		release_models()
+		free = torch.cuda.mem_get_info()[0] / 1024 ** 3
+		fit = fit_batch(model, batch_size, free)
+	if fit == 0:
+		return "cpu", batch_size, f"only {free:.1f} GB of GPU memory free (other apps?), ran on the CPU"
+	if fit < batch_size:
+		return "cuda", fit, f"{free:.1f} GB of GPU memory free, used batch size {fit}"
+	return "cuda", batch_size, ""
+
+
 def _with_memory_fallback(media, model, language, hint, device, compute, batch_size, chunk_size, beam_size, step) -> dict:
 	"""
 	Run _transcribe_one; when the GPU runs out of memory, free the models and retry with half the batch size,
 	down to 1, then on the CPU. What was changed is added to the file's notes.
 	"""
 	notes = []
+	if device == "cuda":
+		device, batch_size, note = _plan_gpu(model, batch_size)
+		notes += [note] if note else []
 	while True:
 		try:
 			r = _transcribe_one(media, model, language, hint, device, compute, batch_size, chunk_size, beam_size, step)
@@ -272,7 +321,7 @@ def transcribe(media_files, media_path, model, language, hint, formats, device, 
 	"""
 	items = _media_list(media_files, media_path)
 	model = (model or HW["model"]).strip()
-	device = "cuda" if device == "gpu" and torch.cuda.is_available() else "cpu"
+	device = "cuda" if device == "gpu" and HW["device"] == "gpu" else "cpu"
 	for key, value in (("last_model", model), ("last_language", language), ("last_formats", formats)):
 		write_config_value(key, value)  # remembered for next time
 	save_dir = Path(create_save_folder(save_root.strip() or "outputs"))
@@ -445,7 +494,7 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 					save_root_in = gr.Textbox(label="Output folder", value="outputs", lines=1)
 					with gr.Row():
 						device_in = gr.Radio(["gpu", "cpu"], value=HW["device"], label="Device",
-											 interactive=torch.cuda.is_available())
+											 interactive=HW["device"] == "gpu")
 						compute_in = gr.Dropdown(["auto", "float16", "int8", "int8_float16", "float32"], value="auto",
 												 label="Precision", info="auto: float16 on GPU, int8 on CPU")
 					with gr.Row():

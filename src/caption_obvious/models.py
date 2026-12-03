@@ -271,6 +271,23 @@ def _load_vad(device, vad_model=None, vad_options=None):
 	default_vad_options["chunk_size"] = 16
 	return vad_model, default_vad_options
 
+def cuda_usable() -> bool:
+	"""True when there is an NVIDIA GPU and this PyTorch build has code for it.
+
+	The CUDA 12.8 builds start at Volta (sm_70), so e.g. a GTX 1080 is visible
+	but would fail on the first operation; such GPUs are treated as absent.
+
+	Returns:
+		bool: Whether models can run on the GPU.
+	"""
+	if not torch.cuda.is_available():
+		return False
+	major, minor = torch.cuda.get_device_capability(0)
+	# a build for sm_XY also runs on later GPUs with the same major version
+	built = [int(a[3:].rstrip("abf")) for a in torch.cuda.get_arch_list() if a.startswith("sm_")]
+	return any(sm // 10 == major and sm % 10 <= minor for sm in built)
+
+
 class ParakeetModel(CustomWhisper):
 	"""
 	NVIDIA Parakeet TDT (NeMo) behind the CustomWhisper interface: same VAD
@@ -327,7 +344,8 @@ def load_parakeet_model(
 		hint = "NeMo does not support native Windows; run the app in WSL" if sys.platform == "win32" else "pip install 'nemo_toolkit[asr]'"
 		raise ImportError(f"Parakeet models need NVIDIA NeMo ({hint})") from e
 	# shortcut: always float32 and greedy TDT decoding (compute_type/beam_size ignored); 0.6B fits easily
-	model = nemo_asr.models.ASRModel.from_pretrained(model_name=model_id).eval()
+	# map_location: NeMo otherwise loads onto the GPU even when the CPU was asked for
+	model = nemo_asr.models.ASRModel.from_pretrained(model_name=model_id, map_location=torch.device(device)).eval()
 	vad_model, vad_params = _load_vad(device, vad_model, vad_options)
 	return ParakeetModel(model, None, vad_model, vad_params, device, torch.float32, 1)
 
