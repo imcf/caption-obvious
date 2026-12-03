@@ -16,6 +16,8 @@ sys.stdout = _stdout
 import argparse
 import gc
 import html
+import re
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from pathlib import Path
@@ -223,9 +225,35 @@ def _short_error(e: Exception) -> str:
 	return (lines[-1] if lines else type(e).__name__)[:200]
 
 
+def _stream_text(asr, kind: str, sink):
+	"""Hand each piece of text to sink as the model produces it; returns a function that undoes this.
+
+	shortcut: for Whisper this shadows the pipeline's __call__ on the instance, which whisperx's transcribe()
+	reads through self to iterate over VAD segments; re-check after a whisperx upgrade (the preview just
+	stays empty if that changes).
+	"""
+	name = "__call__" if kind == "whisper" else "_transcribe_segments"
+	orig = getattr(asr, name)
+	if kind == "whisper":
+		def wrapped(*args, **kwargs):
+			for out in orig(*args, **kwargs):
+				text = out["text"]
+				sink(text[0] if isinstance(text, list) else text)
+				yield out
+	else:
+		def wrapped(segments, language):
+			texts = orig(segments, language)
+			for text in texts:
+				sink(text)
+			return texts
+	setattr(asr, name, wrapped)
+	return lambda: asr.__dict__.pop(name, None)
+
+
 def _transcribe_one(media: str, model: str, language: str, hint: str, device: str, compute: str, batch_size: int,
-					chunk_size: int, beam_size: int, step) -> dict:
-	"""Transcribe and align one file; step(fraction, text) reports progress within this file."""
+					chunk_size: int, beam_size: int, step, on_text=None) -> dict:
+	"""Transcribe and align one file; step(fraction, text) reports progress within this file and
+	on_text(text) receives each transcribed piece as soon as it exists."""
 	kind = model_kind(model)
 	step(0.0, "Reading audio")
 	audio = whisperx.load_audio(media)  # ffmpeg decodes video too
@@ -245,11 +273,16 @@ def _transcribe_one(media: str, model: str, language: str, hint: str, device: st
 	asr = _load_asr(model, device, compute, beam_size, hint)
 	step(0.15, "Transcribing")
 	t0 = time.time()
-	if kind == "whisper":
-		result = asr.transcribe(audio, batch_size=batch_size, language=lang, chunk_size=chunk_size)
-	else:  # custom models take language names
-		result = asr.transcribe(audio, batch_size=batch_size, language=CODE_TO_NAME.get(lang) if lang else None,
-								chunk_size=chunk_size, print_progress=False)
+	undo = _stream_text(asr, kind, on_text) if on_text else None
+	try:
+		if kind == "whisper":
+			result = asr.transcribe(audio, batch_size=batch_size, language=lang, chunk_size=chunk_size)
+		else:  # custom models take language names
+			result = asr.transcribe(audio, batch_size=batch_size, language=CODE_TO_NAME.get(lang) if lang else None,
+									chunk_size=chunk_size, print_progress=False)
+	finally:
+		if undo:
+			undo()
 	time_asr = time.time() - t0
 	lang = result.get("language") or lang or "en"
 	align_lang = lang if lang in ALIGN_LANGS else "en"
@@ -303,7 +336,8 @@ def _plan_gpu(model: str, batch_size: int) -> tuple[str, int, str]:
 	return "cuda", batch_size, ""
 
 
-def _with_memory_fallback(media, model, language, hint, device, compute, batch_size, chunk_size, beam_size, step) -> dict:
+def _with_memory_fallback(media, model, language, hint, device, compute, batch_size, chunk_size, beam_size, step,
+						  on_text=None) -> dict:
 	"""
 	Run _transcribe_one; when the GPU runs out of memory, free the models and retry with half the batch size,
 	down to 1, then on the CPU. What was changed is added to the file's notes.
@@ -314,7 +348,8 @@ def _with_memory_fallback(media, model, language, hint, device, compute, batch_s
 		notes += [note] if note else []
 	while True:
 		try:
-			r = _transcribe_one(media, model, language, hint, device, compute, batch_size, chunk_size, beam_size, step)
+			r = _transcribe_one(media, model, language, hint, device, compute, batch_size, chunk_size, beam_size, step,
+								on_text=on_text)
 			r["notes"] = notes + r["notes"]
 			return r
 		except Exception as e:
@@ -337,8 +372,9 @@ def transcribe(media_files, media_path, model, language, hint, formats, device, 
 	Transcribe one or many files with any model: align words, save the chosen formats and create an editor
 	project per file. A failing file is reported and the others still run.
 
-	Returns:
-		tuple: transcript text, timestamps text, results HTML (with editor links), saved files.
+	Yields:
+		tuple: transcript text, timestamps text, results HTML (with editor links), saved files; while a file
+		runs, only the transcript so far (the other outputs are skipped).
 	"""
 	items = _media_list(media_files, media_path)
 	model = (model or HW["model"]).strip()
@@ -352,9 +388,22 @@ def transcribe(media_files, media_path, model, language, hint, formats, device, 
 		name = Path(media).name
 		prefix = f"{idx + 1}/{n} {name}: " if n > 1 else ""
 		step = lambda f, d, i=idx: progress((i + f) / n, desc=prefix + d)  # noqa: E731
+		live: list[str] = []  # lines so far, shown while the file is transcribed
 		try:
-			r = _with_memory_fallback(media, model, language, (hint or "").strip(), device, compute, int(batch_size),
-									  int(chunk_size), int(beam_size), step)
+			with ThreadPoolExecutor(1) as pool:
+				job = pool.submit(_with_memory_fallback, media, model, language, (hint or "").strip(), device, compute,
+								  int(batch_size), int(chunk_size), int(beam_size), step, on_text=live.append)
+				shown = 0
+				while True:
+					try:
+						r = job.result(timeout=0.5)
+						break
+					except TimeoutError:
+						if len(live) > shown:
+							shown = len(live)
+							head = f"── {name} ──\n" if n > 1 else ""
+							yield ("\n\n".join(texts + [head + "\n".join(t.strip() for t in live)]),
+								   gr.skip(), gr.skip(), gr.skip())
 		except Exception as e:  # noqa: BLE001 - one bad file must not stop a batch
 			print(f"Failed to transcribe {media}: {e!r}", flush=True)
 			reason = _short_error(e)
@@ -391,7 +440,7 @@ def transcribe(media_files, media_path, model, language, hint, formats, device, 
 		release_models()
 	done = sum(1 for r in rows if 'class="co-fail"' not in r)
 	head = f'<p class="co-sum">{done} of {n} files transcribed · saved in <code>{html.escape(str(save_dir))}</code></p>' if n > 1 else ""
-	return "\n\n".join(texts), "\n\n".join(stamps), head + f'<ul class="co-results">{"".join(rows)}</ul>', files
+	yield "\n\n".join(texts), "\n\n".join(stamps), head + f'<ul class="co-results">{"".join(rows)}</ul>', files
 
 
 def _editor_button(pid: str, small: bool = False) -> str:
@@ -427,6 +476,46 @@ def projects_html() -> str:
 		f'<span class="co-card-meta">Edited {time.strftime("%d %b %Y, %H:%M", time.localtime(p["updated"]))}</span></a>'
 		for p in items)
 	return f'<div class="co-grid">{cards}</div>'
+
+
+def search_html(query: str) -> str:
+	"""Every line containing query, across all projects, each linking to that line in the editor."""
+	query = (query or "").strip()
+	if not query:
+		return ""
+	hits = editor_api.search_projects(query)
+	if not hits:
+		return '<p class="co-empty">No line contains that.</p>'
+	mark = re.compile(re.escape(html.escape(query)), re.I)
+	rows = "".join(
+		f'<li><a href="/editor?p={h["id"]}&line={h["line"]}" target="_blank" rel="noopener">'
+		f'<b>{html.escape(h["name"])}</b><span class="co-time">{_clock(h["start"])}</span>'
+		f'{mark.sub(lambda m: f"<mark>{m.group(0)}</mark>", html.escape(h["text"]))}</a></li>' for h in hits)
+	more = " (the first 200)" if len(hits) == 200 else ""
+	return f'<p class="co-sum">{len(hits)} lines{more}</p><ul class="co-hits">{rows}</ul>'
+
+
+def project_choices() -> list[tuple[str, str]]:
+	"""(label, id) of every project, for the batch export picker."""
+	return [(f'{p["name"]} · {time.strftime("%d %b %Y %H:%M", time.localtime(p["updated"]))}', p["id"])
+			for p in editor_api.list_projects()]
+
+
+def refresh_projects():
+	"""Project cards and the export picker's choices."""
+	return projects_html(), gr.update(choices=project_choices())
+
+
+def export_projects(pids: list, formats: list, speakers: bool, burn: bool) -> str:
+	"""Zip the chosen projects' subtitles (and burned-in videos when asked); returns the zip's path."""
+	if not pids:
+		raise gr.Error("Choose at least one project.")
+	if not formats and not burn:
+		raise gr.Error("Choose at least one format.")
+	try:
+		return str(editor_api.export_many(pids, [f.lower() for f in formats], speakers, 42, burn))
+	except editor_api.HTTPException as e:
+		raise gr.Error(str(e.detail)) from e
 
 
 def apply_interface_language(lang: str) -> None:
@@ -479,6 +568,11 @@ footer { display: none !important; }
 .co-card-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .co-card-meta { font-size: 12px; color: var(--body-text-color-subdued); font-variant-numeric: tabular-nums; }
 .co-empty { color: var(--body-text-color-subdued); }
+.co-hits { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+.co-hits a { display: block; padding: 8px 10px; border-radius: 8px; text-decoration: none; color: inherit; }
+.co-hits a:hover { background: var(--background-fill-secondary); }
+.co-hits .co-time { color: var(--body-text-color-subdued); font-variant-numeric: tabular-nums; margin: 0 6px; }
+.co-hits mark { background: #fde68a; color: #111; border-radius: 3px; padding: 0 2px; }
 .co-results { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
 .co-results li { padding: 12px 14px; border-radius: 14px; border: 1px solid var(--border-color-primary); background: var(--block-background-fill); }
 .co-results li.co-fail { border-color: #ef4444; }
@@ -548,11 +642,26 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 									  type="filepath", height=90)
 			ex_go = gr.Button("Open in editor", variant="primary")
 			ex_link = gr.HTML()
+		with gr.Row():
+			search_in = gr.Textbox(label="Search all projects", placeholder="A word or name, then Enter", scale=4)
+			search_go = gr.Button("Search", scale=1)
+		search_out = gr.HTML()
+		with gr.Accordion("Export several projects at once", open=False):
+			pick_in = gr.Dropdown(project_choices(), multiselect=True, label="Projects")
+			with gr.Row():
+				pick_fmt = gr.CheckboxGroup(["SRT", "VTT", "ASS", "TXT", "JSON"], value=["SRT"], label="Formats")
+				with gr.Column():
+					pick_spk = gr.Checkbox(label="Speaker names in the subtitles")
+					pick_burn = gr.Checkbox(label="Also videos with burned-in subtitles (slow)")
+			pick_go = gr.Button("Export as a zip", variant="primary")
+			pick_out = gr.File(label="Zip")
 		projects_out = gr.HTML()
 		refresh = gr.Button("Refresh", size="sm")
 
 	with gr.Tab("Settings"):
-		gr.Markdown(f"**Hardware:** {HW['label']}  \n**Models folder:** `{MODELS_DIR}`")
+		gr.Markdown(f"**Hardware:** {HW['label']}  \n**Models folder:** `{MODELS_DIR}`  \n"
+					f"**Glossary:** `{editor_api.GLOSSARY.resolve()}`. Point `CAPTION_OBVIOUS_GLOSSARY` at a shared "
+					"file to share corrections with others.")
 		ui_lang = gr.Dropdown(list(LANG_DICT.keys()), value=LANG, label=MSG["lang_select_label"],
 							  info="Language of the original interface messages")
 		ui_apply = gr.Button(MSG["apply_changes"])
@@ -570,14 +679,17 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 
 	go.click(transcribe, inputs=[media_in, path_in, model_in, lang_in, hint_in, formats_in, device_in, compute_in,
 								 batch_in, chunk_in, beam_in, keep_in, save_root_in, split_in, fillers_in],
-			 outputs=[text_out, stamps_out, summary_out, files_out]).then(projects_html, outputs=projects_out)
-	ex_go.click(open_existing, inputs=[ex_media, ex_path, ex_subs], outputs=ex_link).then(projects_html, outputs=projects_out)
-	refresh.click(projects_html, outputs=projects_out)
+			 outputs=[text_out, stamps_out, summary_out, files_out]).then(refresh_projects, outputs=[projects_out, pick_in])
+	ex_go.click(open_existing, inputs=[ex_media, ex_path, ex_subs], outputs=ex_link).then(refresh_projects, outputs=[projects_out, pick_in])
+	refresh.click(refresh_projects, outputs=[projects_out, pick_in])
+	search_go.click(search_html, inputs=search_in, outputs=search_out)
+	search_in.submit(search_html, inputs=search_in, outputs=search_out)
+	pick_go.click(export_projects, inputs=[pick_in, pick_fmt, pick_spk, pick_burn], outputs=pick_out)
 	ui_apply.click(apply_interface_language, inputs=ui_lang)
 	free.click(release_models, outputs=free_out)
 	hf_go.click(save_hf_token, inputs=hf_in, outputs=[hf_out, hf_in])
 	demo.load(restore_settings, outputs=[model_in, lang_in, formats_in, hint_in])
-	demo.load(projects_html, outputs=projects_out)
+	demo.load(refresh_projects, outputs=[projects_out, pick_in])
 
 
 def main() -> None:
