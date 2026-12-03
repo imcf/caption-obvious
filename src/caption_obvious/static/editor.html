@@ -20,6 +20,7 @@ button { background:none; border:1px solid transparent; border-radius:8px; paddi
 button:hover { background:var(--panel2); } button:disabled { opacity:.45; cursor:default; }
 button.solid { background:var(--accent); color:#fff; } button.solid:hover { filter:brightness(1.08); }
 button.line { border-color:var(--line); }
+a.btnlink { color:inherit; border-radius:8px; padding:5px 9px; display:inline-flex; align-items:center; } a.btnlink:hover { background:var(--panel2); }
 input, select, textarea { background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:5px 8px; }
 :focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 svg.i { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; flex:none; }
@@ -130,6 +131,7 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
   <button id="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><svg class="i" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
   <button id="findBtn" title="Find and replace (Ctrl+F)" aria-label="Find and replace"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></button>
   <button id="palBtn" class="line kbtn" title="Command palette">Search actions <kbd id="modKey">Ctrl K</kbd></button>
+  <a id="settingsBtn" class="btnlink" href="/?tab=settings" target="_blank" rel="noopener" title="App settings: glossary file and import, speaker detection token" aria-label="App settings"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></a>
   <div class="pop">
     <button id="moreBtn" aria-haspopup="true" aria-expanded="false" aria-label="More actions" title="More actions"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button>
     <div class="menu" id="moreMenu" hidden>
@@ -192,7 +194,7 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
       <summary>Glossary <small>names and terms</small></summary>
       <table id="gloss"></table>
       <button id="glossAdd" class="line">Add term</button> <button id="glossApply" class="line">Apply to all lines</button>
-      <p style="font-size:12px;color:var(--muted);margin:8px 0 0">Also used as a hint when re-transcribing and in the app's Transcribe screen.</p>
+      <p style="font-size:12px;color:var(--muted);margin:8px 0 0">Also used as a hint when re-transcribing and in the app's Transcribe screen. To import terms or share the glossary, open the app's <a href="/?tab=settings" target="_blank" rel="noopener">Settings</a>.</p>
     </details>
   </aside>
   <section id="list" role="list" aria-label="Subtitle lines"></section>
@@ -572,7 +574,8 @@ function tick() {
     cap.innerHTML = `<span class="c">${s.speaker ? `<span class="spk">${esc(s.speaker)}: </span>` : ""}${body}</span>`;
     const r = rowEl(a); if (r) r.querySelectorAll(".txt .w").forEach((el) => el.classList.toggle("now", +el.dataset.k === wi));
   } else cap.innerHTML = "";
-  if (!media.paused && pressed("follow") && (t < view.t0 || t > view.t0 + view.span * 0.85)) view.t0 = Math.max(0, t - view.span * 0.15);
+  // while playing: follow if switched on; after a jump (selecting a line, restoring): always bring the playhead into view
+  if ((media.paused || pressed("follow")) && (t < view.t0 || t > view.t0 + view.span * 0.85)) view.t0 = Math.max(0, t - view.span * 0.15);
   drawWave();
   $("playIcon").setAttribute("d", media.paused ? ICON.play : ICON.pause); $("play").setAttribute("aria-label", media.paused ? "Play" : "Pause");
 }
@@ -786,11 +789,13 @@ document.addEventListener("keydown", (e) => {
   if (pos && segs.length) {
     sel = Math.max(0, Math.min(pos.sel | 0, segs.length - 1));
     media.addEventListener("loadedmetadata", () => { media.currentTime = Math.min(pos.t || 0, media.duration || 0); }, { once: true });
+    // instant, not smooth: a smooth scroll through hundreds of lines is cut short while the page settles
+    requestAnimationFrame(() => { if (rowEl(sel)) rowEl(sel).scrollIntoView({ block: "center" }); });
     if (pos.t > 1 && !pos.jump) toast(`Back where you left off, at ${fmt(pos.t)}`);
   }
   if (!P.has_video) $("burn").disabled = true;
   if (!P.has_parakeet) $("model").querySelector('option[value*="parakeet"]').remove();  // no NeMo (Windows)
-  renderList(); markSel(true); renderGloss(); setStatus("Saved"); drawWave(); loop();
+  renderList(); markSel(false); renderGloss(); setStatus("Saved"); drawWave(); loop();
 })();
 </script>
 </body>
