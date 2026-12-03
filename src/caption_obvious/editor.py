@@ -241,7 +241,7 @@ def read_glossary() -> list[dict]:
 
 
 def glossary_hint() -> str:
-	"""Glossary target terms as a comma-separated hint for Whisper."""
+	"""Glossary target terms as comma-separated hint words (Whisper and Parakeet)."""
 	return ", ".join(dict.fromkeys(g["to"] for g in read_glossary() if g.get("to")))
 
 
@@ -274,6 +274,7 @@ def _asr(name: str, language: Optional[str], hint: str):
 		if "parakeet" in name:
 			from .models import load_parakeet_model
 			model = load_parakeet_model(name, DEVICE)
+			model.set_hints(hint)
 		else:
 			model = whisperx.load_model(name, DEVICE, compute_type="float16" if DEVICE == "cuda" else "int8",
 										language=language, download_root=str(MODELS_DIR / "whisperx"),

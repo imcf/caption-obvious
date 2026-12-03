@@ -278,6 +278,33 @@ class ParakeetModel(CustomWhisper):
 	Parakeet has no language ID: with language "auto" the result has no language
 	and alignment falls back to English, so pick the language for good timestamps.
 	"""
+	hints = ""
+
+	def set_hints(self, hint: str) -> None:
+		"""Boost comma-separated names and terms during decoding (NeMo phrase boosting).
+
+		Parameters:
+			hint (str): Comma-separated phrases, or "" to turn boosting off.
+		"""
+		if hint == self.hints:
+			return
+		import copy
+		from omegaconf import open_dict
+		if not hasattr(self, "_base_decoding"):
+			self._base_decoding = copy.deepcopy(self.model.cfg.decoding)
+		cfg = copy.deepcopy(self._base_decoding)
+		phrases = [p.strip() for p in hint.split(",") if p.strip()]
+		with open_dict(cfg):
+			cfg.strategy = "greedy_batch"
+			if phrases:
+				# Tuned on the Spanish example: weight 1 fixes rare names with no false hits;
+				# alpha x context_score >= 4 starts inserting unrelated phrases.
+				cfg.greedy.boosting_tree = {"key_phrases_list": phrases, "context_score": 1.0, "depth_scaling": 2.0,
+											"use_triton": str(self.device).startswith("cuda")}
+				cfg.greedy.boosting_tree_alpha = 1.0
+		self.model.change_decoding_strategy(cfg, verbose=False)
+		self.hints = hint
+
 	def _transcribe_segments(self, segments, language):
 		with torch.inference_mode():
 			hyps = self.model.transcribe(list(segments), batch_size=len(segments), verbose=False)

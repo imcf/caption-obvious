@@ -113,6 +113,8 @@ def _load_asr(model: str, device: str, compute: str, beam_size: int, hint: str):
 		compute = "float16" if device == "cuda" else "float32"
 	key = (model, device, compute, beam_size, hint if kind == "whisper" else "")
 	if g_model is not None and g_model_key == key:
+		if kind == "parakeet":
+			g_model.set_hints(hint)  # Parakeet changes hints in place, no reload
 		return g_model
 	g_model = None
 	gc.collect()
@@ -121,6 +123,7 @@ def _load_asr(model: str, device: str, compute: str, beam_size: int, hint: str):
 									  asr_options={"beam_size": beam_size, "hotwords": hint or None})
 	elif kind == "parakeet":
 		g_model = load_parakeet_model(model, device)
+		g_model.set_hints(hint)
 	else:
 		g_model = load_custom_model(model, device, compute_type=compute, beam_size=beam_size,
 									download_root=str(MODELS_DIR / "custom"))
@@ -435,7 +438,7 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 				lang_in = gr.Dropdown(LANGUAGE_CHOICES, value="auto", label="Language")
 				with gr.Accordion("Advanced", open=False):
 					hint_in = gr.Textbox(label="Hint words", lines=1,
-										 info="Names and terms to expect (Whisper only). Filled from the editor's glossary.")
+										 info="Names and terms to expect, comma-separated. Filled from the editor's glossary.")
 					formats_in = gr.CheckboxGroup(["SRT", "VTT", "TXT", "JSON"], value=["SRT", "TXT"], label="Save as")
 					split_in = gr.Checkbox(value=True, label="Subtitle-sized lines",
 										   info="Split long sentences into lines of at most 2 × 42 characters and 7 s")
