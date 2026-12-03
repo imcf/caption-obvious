@@ -747,6 +747,10 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 	demo.load(lambda: (glossary_status(), str(editor_api.glossary_path())), outputs=[gloss_status, gloss_path_in])
 	demo.load(restore_settings, outputs=[model_in, lang_in, formats_in, hint_in])
 	demo.load(refresh_projects, outputs=[projects_out, pick_in])
+	# /?tab=settings (or projects) opens that tab, e.g. from the editor's Settings button
+	demo.load(None, js="""() => { const t = new URLSearchParams(location.search).get("tab"); if (!t) return;
+		const b = [...document.querySelectorAll('button[role="tab"]')].find((x) => x.textContent.trim().toLowerCase() === t);
+		if (b) b.click(); }""")
 
 
 def main() -> None:
