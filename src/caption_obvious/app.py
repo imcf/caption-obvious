@@ -8,6 +8,7 @@ import sys
 _stdout = sys.stdout
 sys.stdout = open(os.devnull, "w")  # silence import-time noise from gradio/torch/whisperx
 import gradio as gr
+import huggingface_hub
 import torch
 import whisperx
 sys.stdout = _stdout
@@ -93,6 +94,26 @@ def model_kind(model: str) -> str:
 g_model, g_model_key = None, None
 g_align, g_align_lang = None, None
 g_lid = None  # tiny Whisper used only to detect the language for models that cannot
+
+
+def save_hf_token(token: str) -> tuple[str, str]:
+	"""Store a Hugging Face token (when given) and report whether speaker detection can run.
+
+	Parameters:
+		token (str): Token pasted in Settings, or "" to only check.
+
+	Returns:
+		tuple[str, str]: Status message, and "" to clear the token field.
+	"""
+	if not editor_api.ALLOW_LOCAL_PATHS:
+		return "Not available on a shared link.", ""
+	token = (token or "").strip()
+	if token:
+		try:
+			huggingface_hub.login(token=token, add_to_git_credential=False)
+		except Exception as e:  # noqa: BLE001 - invalid token or no connection
+			return f"Could not save the token: {_short_error(e)}", ""
+	return editor_api.diarization_access() or "Speaker detection is ready.", ""
 
 
 def release_models() -> str:
@@ -537,6 +558,15 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 		ui_apply = gr.Button(MSG["apply_changes"])
 		free = gr.Button("Free memory (unload all models)")
 		free_out = gr.Markdown()
+		gr.Markdown("**Speaker detection** needs a free Hugging Face token (type *Read*, from "
+					"[huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)) and the terms of "
+					f"[{editor_api.DIARIZATION_MODEL}](https://huggingface.co/{editor_api.DIARIZATION_MODEL}) accepted.")
+		with gr.Row():
+			hf_in = gr.Textbox(label="Hugging Face token", type="password", scale=4,
+							   placeholder="A token is set" if huggingface_hub.get_token() else "hf_...",
+							   info="Stored where the Hugging Face tools keep it (~/.cache/huggingface/token)")
+			hf_go = gr.Button("Save and check", scale=1)
+		hf_out = gr.Markdown()
 
 	go.click(transcribe, inputs=[media_in, path_in, model_in, lang_in, hint_in, formats_in, device_in, compute_in,
 								 batch_in, chunk_in, beam_in, keep_in, save_root_in, split_in, fillers_in],
@@ -545,6 +575,7 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 	refresh.click(projects_html, outputs=projects_out)
 	ui_apply.click(apply_interface_language, inputs=ui_lang)
 	free.click(release_models, outputs=free_out)
+	hf_go.click(save_hf_token, inputs=hf_in, outputs=[hf_out, hf_in])
 	demo.load(restore_settings, outputs=[model_in, lang_in, formats_in, hint_in])
 	demo.load(projects_html, outputs=projects_out)
 

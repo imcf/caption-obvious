@@ -40,8 +40,8 @@ started as a fork of
   Windows. Everything runs on CPU too, but much more slowly.
 - Disk space: about 11 GB for the environment, plus about 3 GB for the
   default models (more for larger Whisper models).
-- Optional, for speaker detection: a Hugging Face token (`HF_TOKEN`) with
-  the terms of `pyannote/speaker-diarization-3.1` accepted.
+- Optional, for speaker detection: a free Hugging Face account. See
+  [Speaker detection](#speaker-detection).
 
 ## Starting the app
 
@@ -67,17 +67,21 @@ Other tasks:
 | `pixi run test`  | Runs the subtitle and memory-fallback checks        |
 | `pixi shell`     | Opens a shell where `caption-obvious` is available  |
 
-With speaker detection (Linux, macOS):
+### Speaker detection
 
-```bash
-HF_TOKEN=hf_your_token pixi run start
-```
+The editor's *Detect speakers* uses pyannote's free but gated model,
+so it needs a Hugging Face token once:
 
-On Windows (PowerShell):
+1. Sign in on [huggingface.co](https://huggingface.co) and accept the
+   terms of
+   [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1).
+2. Create a token of type *Read* at
+   [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens).
+3. Paste it in the app's **Settings** tab and click *Save and check*.
 
-```powershell
-$env:HF_TOKEN = "hf_your_token"; pixi run start
-```
+The token is stored where the Hugging Face tools keep it
+(`~/.cache/huggingface/token`), so `hf auth login` works too, and so
+does an `HF_TOKEN` environment variable.
 
 ### Platform notes
 
@@ -152,6 +156,10 @@ Things it does for you:
 - Long sentences are split into subtitle-sized lines (two lines of 42
   characters, at most 7 s), using the word timings, and each line stays
   on screen into the following pause. Turn this off under *Advanced*.
+- Filler words (um, uh, erm, hmm, euh, äh...) are removed, with the
+  punctuation around them fixed. Words that only sound like fillers stay
+  ("er" in German, "um" in Portuguese, "uh-huh"). Turn this off under
+  *Advanced*; the editor can remove them later too.
 - Before each file it checks how much GPU memory is free (other apps
   may hold some) and lowers the batch size, or uses the CPU, to fit.
   If the GPU still runs out of memory, it frees its models and retries
@@ -172,7 +180,13 @@ The transcript reads like a document: uncertain words are highlighted,
 the spoken word is underlined during playback, and a dot in the margin
 marks lines with issues (reading speed, length, overlaps). Click a word
 to jump there and edit. Press `Ctrl`+`K` (`⌘`+`K` on a Mac) to search
-every action, or `?` for the shortcuts. The main ones:
+every action, or `?` for the shortcuts.
+
+Every change saves itself within a second (the status next to the title
+says *Saved*), and each project reopens on the line and at the moment
+where you left it.
+
+The main shortcuts:
 
 | Keys                  | Action                                    |
 | --------------------- | ----------------------------------------- |

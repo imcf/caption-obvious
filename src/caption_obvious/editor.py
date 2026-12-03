@@ -16,11 +16,13 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+import huggingface_hub
 import numpy as np
 import torch
 import whisperx
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
+from huggingface_hub.errors import GatedRepoError
 
 from .config import MODELS_DIR
 from .models import HAS_NEMO, cuda_usable, load_align_model
@@ -181,6 +183,36 @@ def list_projects() -> list[dict]:
 		except (OSError, ValueError, KeyError):
 			continue
 	return sorted(out, key=lambda p: -p["updated"])
+
+
+# ---------- speaker detection access ----------
+
+DIARIZATION_MODEL = "pyannote/speaker-diarization-community-1"  # whisperx's default, free but gated
+
+
+def diarization_access() -> str:
+	"""Why speaker detection cannot run yet ("" when it can): no token, or the model's terms not accepted.
+
+	The token comes from HF_TOKEN or from `hf auth login` / the Settings tab (huggingface_hub's store).
+
+	Returns:
+		str: A message for the user, or "" when everything is in place.
+	"""
+	url = f"https://huggingface.co/{DIARIZATION_MODEL}"
+	token = huggingface_hub.get_token()
+	if not token:
+		return (f"Speaker detection needs a free Hugging Face token. Accept the model's terms at {url}, "
+				"then paste a token (huggingface.co/settings/tokens, type Read) in the app's Settings tab.")
+	try:
+		huggingface_hub.whoami(token=token)
+		huggingface_hub.auth_check(DIARIZATION_MODEL, token=token)
+	except GatedRepoError:
+		return f"Your Hugging Face account has not accepted the speaker model's terms yet: open {url} and accept them."
+	except OSError as e:  # requests/Hub HTTP errors are OSErrors too
+		if getattr(getattr(e, "response", None), "status_code", 0) == 401:
+			return "The Hugging Face token was refused. Paste a new one in the app's Settings tab."
+		# otherwise offline or the Hub is down: the model may already be cached, so let the pipeline try
+	return ""
 
 
 # ---------- filler words ----------
@@ -449,13 +481,12 @@ def attach(app: FastAPI) -> None:
 	@app.post("/editor/api/p/{pid}/diarize")
 	def diarize(pid: str, body: dict = Body(default={})):
 		p = _load(pid)
-		token = os.environ.get("HF_TOKEN")
-		if not token:
-			raise HTTPException(400, "Speaker detection needs a Hugging Face token: accept the terms of "
-									 "pyannote/speaker-diarization-3.1 on huggingface.co, then start the app with HF_TOKEN set.")
+		problem = diarization_access()
+		if problem:
+			raise HTTPException(400, problem)
 		from whisperx.diarize import DiarizationPipeline
 		with _gpu_lock:
-			pipe = DiarizationPipeline(use_auth_token=token, device=DEVICE)
+			pipe = DiarizationPipeline(model_name=DIARIZATION_MODEL, token=huggingface_hub.get_token(), device=DEVICE)
 			turns = pipe(_audio(p), min_speakers=body.get("min_speakers"), max_speakers=body.get("max_speakers"))
 			del pipe
 		segs = _clean_segments(body.get("segments", p["segments"]))
