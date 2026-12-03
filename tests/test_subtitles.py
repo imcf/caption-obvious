@@ -1,5 +1,6 @@
 """Round-trip checks for subtitle import/export. Run: pixi run test"""
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -66,5 +67,22 @@ assert [(x["start"], x["end"]) for x in snapped] == [(1.3, 3.92), (4.0, 5.97), (
 assert changed == 3 and lines[0]["start"] == 1.0, "input must not change"
 assert all(b["start"] - a["end"] >= 0.079 for a, b in zip(snapped, snapped[1:]))
 assert snap_to_shots([{"start": 1.0, "end": 1.3, "text": "x", "words": []}], [1.2])[1] == 0  # too short to move
+
+# glossary import: JSON list or object, CSV/TSV/semicolon tables with or without a header; merging
+from caption_obvious import editor  # noqa: E402
+
+pair = [{"from": "Grosh", "to": "Grusch"}]
+assert editor.parse_glossary(json.dumps(pair)) == pair
+assert editor.parse_glossary('{"Grosh": "Grusch"}') == pair
+assert editor.parse_glossary("\ufeffheard,correct\nGrosh,Grusch\n") == pair
+assert editor.parse_glossary("Grosh\tGrusch") == pair
+assert editor.parse_glossary("Grosh;Grusch\n") == pair
+assert editor.parse_glossary("just some text") == []
+with tempfile.TemporaryDirectory() as tmp:
+	os.environ["CAPTION_OBVIOUS_GLOSSARY"] = os.path.join(tmp, "g.json")
+	assert editor.merge_glossary(pair + [{"from": "Kongres", "to": "Congreso"}, {"from": "x", "to": ""}]) == (2, 0)
+	assert editor.merge_glossary([{"from": "grosh", "to": "Grüsch"}, {"from": "Kongres", "to": "Congreso"}]) == (0, 1)
+	assert editor.parse_glossary(editor.glossary_csv()) == [{"from": "Grosh", "to": "Grüsch"}, {"from": "Kongres", "to": "Congreso"}]
+	del os.environ["CAPTION_OBVIOUS_GLOSSARY"]
 
 print("ok")

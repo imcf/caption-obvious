@@ -118,6 +118,46 @@ def save_hf_token(token: str) -> tuple[str, str]:
 	return editor_api.diarization_access() or "Speaker detection is ready.", ""
 
 
+def glossary_status() -> str:
+	"""Which glossary file is in use and how many terms it has."""
+	n = len(editor_api.read_glossary())
+	env = " (set by `CAPTION_OBVIOUS_GLOSSARY`)" if os.environ.get("CAPTION_OBVIOUS_GLOSSARY") else ""
+	return f"Using `{editor_api.glossary_path().resolve()}`{env} · {n} term{'' if n == 1 else 's'}."
+
+
+def switch_glossary(path: str) -> tuple[str, str, str]:
+	"""Use another glossary file (e.g. a shared one); returns the status, the new hint words and the path."""
+	if not editor_api.ALLOW_LOCAL_PATHS:
+		raise gr.Error("Not available on a shared link.")
+	gr.Info(editor_api.use_glossary_file(path or ""))
+	return glossary_status(), editor_api.glossary_hint(), str(editor_api.glossary_path())
+
+
+def import_glossary(file: str) -> tuple[str, str, None]:
+	"""Merge the terms of an uploaded glossary (JSON or a CSV/TSV table) into the current one."""
+	if not file:
+		raise gr.Error("Choose a glossary file first.")
+	try:
+		terms = editor_api.parse_glossary(Path(file).read_text(encoding="utf-8"))
+	except (OSError, UnicodeDecodeError) as e:
+		raise gr.Error(f"Could not read the file: {e}") from e
+	if not terms:
+		raise gr.Error("No terms found. Use JSON, or a table with the heard and the correct spelling in its "
+					   "first two columns.")
+	added, updated = editor_api.merge_glossary(terms)
+	gr.Info(f"{added} term{'' if added == 1 else 's'} added, {updated} updated.")
+	return glossary_status(), editor_api.glossary_hint(), None
+
+
+def download_glossary() -> str:
+	"""The glossary as a CSV file (opens in spreadsheets; Import reads it back)."""
+	folder = Path("outputs") / "exports"
+	folder.mkdir(parents=True, exist_ok=True)
+	path = folder / "glossary.csv"
+	path.write_text(editor_api.glossary_csv(), encoding="utf-8-sig")  # BOM: Excel reads UTF-8 correctly
+	return str(path)
+
+
 def release_models() -> str:
 	"""Free every loaded model (GPU memory too)."""
 	global g_model, g_model_key, g_align, g_align_lang, g_lid
@@ -659,9 +699,7 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 		refresh = gr.Button("Refresh", size="sm")
 
 	with gr.Tab("Settings"):
-		gr.Markdown(f"**Hardware:** {HW['label']}  \n**Models folder:** `{MODELS_DIR}`  \n"
-					f"**Glossary:** `{editor_api.GLOSSARY.resolve()}`. Point `CAPTION_OBVIOUS_GLOSSARY` at a shared "
-					"file to share corrections with others.")
+		gr.Markdown(f"**Hardware:** {HW['label']}  \n**Models folder:** `{MODELS_DIR}`")
 		ui_lang = gr.Dropdown(list(LANG_DICT.keys()), value=LANG, label=MSG["lang_select_label"],
 							  info="Language of the original interface messages")
 		ui_apply = gr.Button(MSG["apply_changes"])
@@ -676,6 +714,21 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 							   info="Stored where the Hugging Face tools keep it (~/.cache/huggingface/token)")
 			hf_go = gr.Button("Save and check", scale=1)
 		hf_out = gr.Markdown()
+		gr.Markdown("**Glossary**: names and terms with their correct spelling. They are hint words for every "
+					"transcription, and the editor adds the corrections you make.")
+		gloss_status = gr.Markdown(glossary_status())
+		with gr.Row():
+			gloss_path_in = gr.Textbox(label="Glossary file", value=str(editor_api.glossary_path()), scale=4,
+									   info="On a shared drive or synced folder, everyone who uses the same file "
+											"shares terms and corrections. Empty: this folder's own glossary.")
+			gloss_use = gr.Button("Use this file", scale=1)
+		with gr.Row():
+			gloss_file = gr.File(label="Import terms (.json, .csv, .tsv, .txt)", type="filepath", height=150,
+								 file_types=[".json", ".csv", ".tsv", ".txt"])
+			with gr.Column():
+				gloss_import = gr.Button("Import", variant="primary")
+				gloss_dl = gr.Button("Download as CSV")
+				gloss_out = gr.File(label="Glossary", height=60)
 
 	go.click(transcribe, inputs=[media_in, path_in, model_in, lang_in, hint_in, formats_in, device_in, compute_in,
 								 batch_in, chunk_in, beam_in, keep_in, save_root_in, split_in, fillers_in],
@@ -688,6 +741,10 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 	ui_apply.click(apply_interface_language, inputs=ui_lang)
 	free.click(release_models, outputs=free_out)
 	hf_go.click(save_hf_token, inputs=hf_in, outputs=[hf_out, hf_in])
+	gloss_use.click(switch_glossary, inputs=gloss_path_in, outputs=[gloss_status, hint_in, gloss_path_in])
+	gloss_import.click(import_glossary, inputs=gloss_file, outputs=[gloss_status, hint_in, gloss_file])
+	gloss_dl.click(download_glossary, outputs=gloss_out)
+	demo.load(lambda: (glossary_status(), str(editor_api.glossary_path())), outputs=[gloss_status, gloss_path_in])
 	demo.load(restore_settings, outputs=[model_in, lang_in, formats_in, hint_in])
 	demo.load(refresh_projects, outputs=[projects_out, pick_in])
 

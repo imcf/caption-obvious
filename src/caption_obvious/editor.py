@@ -6,6 +6,8 @@ with word timestamps, the source of truth), peaks.json (waveform) and, when
 the browser cannot play the source, a preview.mp4/m4a copy.
 """
 import bisect
+import csv
+import io
 import json
 import os
 import re
@@ -26,13 +28,12 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 from huggingface_hub.errors import GatedRepoError
 
-from .config import MODELS_DIR
+from .config import MODELS_DIR, read_config_value, write_config_value
 from .models import HAS_NEMO, cuda_usable, load_align_model
 from .utils import alignments2subtitles, float_to_time_str, srt_to_rows
 
 PROJECTS = Path("outputs") / "editor"
-# set CAPTION_OBVIOUS_GLOSSARY to a shared file (network drive, synced folder) to share corrections
-GLOSSARY = Path(os.environ.get("CAPTION_OBVIOUS_GLOSSARY") or Path("configs") / "glossary.json")
+DEFAULT_GLOSSARY = Path("configs") / "glossary.json"
 PAGE = Path(__file__).resolve().parent / "static" / "editor.html"
 PEAKS_PER_SEC = 50
 SAMPLE_RATE = 16000
@@ -453,9 +454,17 @@ def export_many(pids: list[str], formats: list[str], speakers: bool = False, max
 
 # ---------- glossary ----------
 
+def glossary_path() -> Path:
+	"""The glossary file: CAPTION_OBVIOUS_GLOSSARY, else the file chosen in Settings, else configs/glossary.json.
+
+	A file on a shared drive or synced folder shares everyone's corrections.
+	"""
+	return Path(os.environ.get("CAPTION_OBVIOUS_GLOSSARY") or read_config_value("glossary_path")[0] or DEFAULT_GLOSSARY)
+
+
 def read_glossary() -> list[dict]:
 	try:
-		return json.loads(GLOSSARY.read_text(encoding="utf-8"))
+		return json.loads(glossary_path().read_text(encoding="utf-8"))
 	except (OSError, ValueError):
 		return []
 
@@ -464,11 +473,102 @@ def write_glossary(items: list[dict]) -> list[dict]:
 	"""Save the glossary atomically (a shared file is never seen half-written) and return what was saved."""
 	clean = [{"from": str(g.get("from", "")).strip(), "to": str(g.get("to", "")).strip()}
 			 for g in items if str(g.get("from", "")).strip()]
-	GLOSSARY.parent.mkdir(parents=True, exist_ok=True)
-	tmp = GLOSSARY.with_name(f".{GLOSSARY.name}.{uuid.uuid4().hex}.tmp")
+	path = glossary_path()
+	path.parent.mkdir(parents=True, exist_ok=True)
+	tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
 	tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=1), encoding="utf-8")
-	os.replace(tmp, GLOSSARY)
+	os.replace(tmp, path)
 	return clean
+
+
+def use_glossary_file(path: str) -> str:
+	"""Switch to another glossary file, e.g. a shared one; a file that does not exist yet starts with the
+	current terms. An empty path goes back to this folder's own glossary.
+
+	Parameters:
+		path (str): File (or folder, meaning glossary.json in it), or "".
+
+	Returns:
+		str: What happened, for the user.
+	"""
+	if os.environ.get("CAPTION_OBVIOUS_GLOSSARY"):
+		return "CAPTION_OBVIOUS_GLOSSARY is set and takes precedence; unset it to choose the file here."
+	path = path.strip().strip('"')
+	target = Path(path).expanduser() if path else DEFAULT_GLOSSARY
+	if target.is_dir() or path.endswith(("/", "\\")) or not target.suffix:  # a folder, existing or not
+		target = target / "glossary.json"
+	current, previous = read_glossary(), read_config_value("glossary_path")[0]
+	write_config_value("glossary_path", str(target) if path else None)
+	try:
+		if not target.exists():
+			write_glossary(current)
+		elif not isinstance(json.loads(target.read_text(encoding="utf-8")), list):
+			raise ValueError("not a glossary")
+	except (OSError, ValueError) as e:
+		write_config_value("glossary_path", previous)
+		return f"Could not use {target}: {e}"
+	return f"Using {target.resolve()} ({len(read_glossary())} terms)."
+
+
+def parse_glossary(text: str) -> list[dict]:
+	"""Terms from a glossary file: JSON (a list of {"from", "to"} or {"heard": "correct"}) or a table
+	with the heard and the correct spelling in the first two columns (CSV, TSV or semicolons).
+
+	Parameters:
+		text (str): File contents.
+
+	Returns:
+		list[dict]: Terms as {"from", "to"}.
+	"""
+	text = text.lstrip("\ufeff")
+	try:
+		data = json.loads(text)
+	except ValueError:
+		data = None
+	if isinstance(data, dict):
+		return [{"from": str(k), "to": str(v)} for k, v in data.items()]
+	if isinstance(data, list):
+		return [{"from": str(g.get("from", "")), "to": str(g.get("to", ""))} for g in data if isinstance(g, dict)]
+	delim = "\t" if "\t" in text else ";" if text.count(";") > text.count(",") else ","
+	rows = [r for r in csv.reader(text.splitlines(), delimiter=delim) if len(r) >= 2 and r[0].strip()]
+	if rows and rows[0][0].strip().lower() in ("from", "heard", "heard as", "wrong", "incorrect"):
+		rows = rows[1:]  # header
+	return [{"from": r[0], "to": r[1]} for r in rows]
+
+
+def merge_glossary(terms: list[dict]) -> tuple[int, int]:
+	"""Add new terms to the glossary and update the spelling of known ones.
+
+	Parameters:
+		terms (list[dict]): Terms as {"from", "to"}; empty ones are skipped.
+
+	Returns:
+		tuple[int, int]: How many were added, and how many updated.
+	"""
+	items = read_glossary()
+	known = {g["from"].strip().lower(): g for g in items}
+	added = updated = 0
+	for g in terms:
+		heard, correct = str(g.get("from", "")).strip(), str(g.get("to", "")).strip()
+		if not heard or not correct:
+			continue
+		old = known.get(heard.lower())
+		if old is None:
+			items.append({"from": heard, "to": correct})
+			known[heard.lower()] = items[-1]
+			added += 1
+		elif old["to"] != correct:
+			old["to"] = correct
+			updated += 1
+	write_glossary(items)
+	return added, updated
+
+
+def glossary_csv() -> str:
+	"""The glossary as CSV (heard, correct), for spreadsheets; import reads it back."""
+	out = io.StringIO()
+	csv.writer(out).writerows([["heard", "correct"]] + [[g["from"], g["to"]] for g in read_glossary()])
+	return out.getvalue()
 
 
 def add_glossary_term(heard: str, correct: str) -> list[dict]:

@@ -131,15 +131,20 @@ The app keeps its own data in the folder it is started from:
 (settings and the glossary). The pixi tasks always start it from the
 repository root.
 
-To share the glossary, and so the corrections everyone teaches the app,
-point `CAPTION_OBVIOUS_GLOSSARY` at one file on a shared disk or synced
-folder, on every computer:
+The **Settings** tab manages the glossary (names and terms with their
+correct spelling, used as hint words and learned from your corrections):
 
-```bash
-CAPTION_OBVIOUS_GLOSSARY=/mnt/team/caption-obvious/glossary.json pixi run start
-```
+- *Import* merges terms from a file: JSON, or a table (CSV, TSV) with
+  the heard and the correct spelling in its first two columns, e.g.
+  exported from a spreadsheet. *Download as CSV* gives the glossary back
+  in that form.
+- *Glossary file* chooses where it is kept. Put it on a shared drive or
+  synced folder, and everyone who uses the same file shares the terms
+  and corrections; a new file starts with your current terms. Leave it
+  empty for this folder's own glossary.
 
-The Settings tab shows which glossary file is in use.
+For a scripted setup, the environment variable `CAPTION_OBVIOUS_GLOSSARY`
+sets the file too and takes precedence.
 
 ## Using it
 
