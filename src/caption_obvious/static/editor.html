@@ -112,6 +112,8 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
 #toasts { position:fixed; right:16px; bottom:150px; display:flex; flex-direction:column; gap:8px; z-index:30; }
 .toast { background:var(--panel); border:1px solid var(--line); box-shadow:var(--shadow); padding:9px 14px; border-radius:10px; max-width:420px; animation:in .18s ease-out; }
 .toast.err { border-color:var(--bad); }
+.toast.act { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.toast.act button { padding:3px 10px; }
 @keyframes in { from { transform:translateY(6px); opacity:0 } }
 @media (prefers-reduced-motion: reduce) { * { animation:none !important; transition:none !important; } }
 </style>
@@ -140,6 +142,8 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
       <button id="fillers">Remove filler words</button>
       <button id="alignAll">Re-align out-of-date lines</button>
       <button id="diarize">Detect speakers</button>
+      <button id="renameSpk">Rename a speaker everywhere</button>
+      <button id="shots">Snap timings to shot changes</button>
       <hr>
       <button id="help">Keyboard shortcuts <span class="hint">?</span></button>
     </div>
@@ -203,6 +207,7 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
     <dt><kbd>Ctrl</kbd> <kbd>Space</kbd></dt><dd>Play or pause (<kbd>Space</kbd> when not typing)</dd>
     <dt><kbd>Alt</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Previous or next line</dd>
     <dt><kbd>Alt</kbd> <kbd>N</kbd></dt><dd>Next line with an issue or uncertain words</dd>
+    <dt><kbd>Alt</kbd> <kbd>U</kbd></dt><dd>Next uncertain word: plays it and selects it to retype; pressing again without a change marks it as checked</dd>
     <dt><kbd>Alt</kbd> <kbd>I</kbd> / <kbd>O</kbd></dt><dd>Set line start / end to the playhead</dd>
     <dt><kbd>Alt</kbd> <kbd>←</kbd> <kbd>→</kbd></dt><dd>Move start by 0.1 s (add <kbd>Shift</kbd> for the end)</dd>
     <dt><kbd>Enter</kbd></dt><dd>Edit the selected line</dd>
@@ -236,6 +241,11 @@ const fmt = (t) => { if (!isFinite(t)) return "–"; const neg = t < 0; t = Math
 const parseT = (v) => { const p = String(v).trim().replace(",", ".").split(":"); if (!p.every((x) => x !== "" && !isNaN(x))) return NaN; return p.reduce((a, x) => a * 60 + +x, 0); };
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+function toastActions(msg, actions, ms = 12000) {
+  const d = document.createElement("div"); d.className = "toast act"; d.append(msg);
+  actions.forEach(([label, fn]) => { const b = document.createElement("button"); b.className = "line"; b.textContent = label; b.onclick = () => { b.remove(); if (!d.querySelector("button")) d.remove(); fn(); }; d.append(b); });
+  $("toasts").append(d); setTimeout(() => d.remove(), ms);
+}
 function toast(msg, err) { const d = document.createElement("div"); d.className = "toast" + (err ? " err" : ""); d.textContent = msg; $("toasts").append(d); setTimeout(() => d.remove(), err ? 7000 : 2600); }
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -361,12 +371,72 @@ function select(i, seek = true, scroll = true) {
 }
 function startEdit(i, caret) {
   if (editing === i) return; if (editing !== -1) stopEdit();
-  editing = i; sel = i; renderRow(i); markSel(false);
+  editing = i; sel = i; editBefore = segs[i].text; renderRow(i); markSel(false);
   const t = rowEl(i).querySelector("textarea"); t.focus(); const pos = caret ?? t.value.length; t.selectionStart = t.selectionEnd = pos; typingSnap = snap();
 }
 function stopEdit() {
   const i = editing; if (i === -1) return; editing = -1; renderRow(i);
   if (segs[i] && segs[i].stale && segs[i].text.trim()) realign([i]);
+  if (segs[i]) offerLearning(i, editBefore);
+}
+let editBefore = "";
+
+// ---------- learning from corrections ----------
+const core = (w) => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+const termRe = (t) => new RegExp(`(?<![\\p{L}\\p{N}])${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "giu");
+function correctionOf(before, after) { // the one changed stretch of up to 4 words, e.g. "Grosh" -> "Grusch"
+  const a = before.split(/\s+/).filter(Boolean), b = after.split(/\s+/).filter(Boolean);
+  let p = 0; while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let q = 0; while (q < a.length - p && q < b.length - p && a[a.length - 1 - q] === b[b.length - 1 - q]) q++;
+  const from = a.slice(p, a.length - q).map(core).filter(Boolean).join(" "), to = b.slice(p, b.length - q).map(core).filter(Boolean).join(" ");
+  if (!from || !to || from === to || a.length - q - p > 4 || b.length - q - p > 4) return null;
+  return { from, to };
+}
+function offerLearning(i, before) {
+  const c = correctionOf(before, segs[i].text); if (!c) return;
+  const re = termRe(c.from), others = segs.reduce((n, s, j) => n + (j !== i ? (s.text.match(re) || []).length : 0), 0);
+  const known = glossary.some((g) => g.from.trim().toLowerCase() === c.from.toLowerCase() && g.to.trim() === c.to);
+  const acts = [];
+  if (others) acts.push([`Replace ${others} more`, () => replaceAll([[re, c.to]])]);
+  if (!known) acts.push(["Add to glossary", () => learnTerm(c.from, c.to)]);
+  if (acts.length) toastActions(`“${c.from}” → “${c.to}”`, acts);
+}
+async function learnTerm(from, to) {
+  try { glossary = await (await api("editor/api/glossary/add", { method: "POST", body: JSON.stringify({ from, to }) })).json(); renderGloss();
+    toast(`Added to the glossary: future transcriptions will expect “${to}”`);
+  } catch (e) { toast("Glossary not saved: " + e.message, true); }
+}
+
+// ---------- review uncertain words ----------
+let review = null, playUntil = null; // review: the uncertain word being checked {i, k, text}
+function nextUncertain() {
+  const r = review && segs[review.i];
+  if (r && r.text === review.text && r.words[review.k]) { r.words[review.k].score = 1; dirty(); } // left as is: checked
+  const from = review ? [review.i, review.k + 1] : [sel, 0];
+  if (editing !== -1) stopEdit();
+  for (let n = 0; n <= segs.length; n++) {
+    const i = (from[0] + n) % segs.length, s = segs[i]; if (!s || s.stale) continue;
+    const k = s.words.findIndex((w, j) => j >= (n === 0 ? from[1] : 0) && w.score !== undefined && w.score < 0.5);
+    if (k < 0) continue;
+    review = { i, k, text: s.text }; startEdit(i, 0);
+    const ta = rowEl(i).querySelector("textarea"), end = caretAfterWord(s.text, k); ta.setSelectionRange(Math.max(0, end - s.words[k].word.length), end);
+    const w = s.words[k];
+    if (media && w.start !== undefined) { media.currentTime = Math.max(0, w.start - 0.4); playUntil = (w.end ?? w.start) + 0.4; media.play(); }
+    return;
+  }
+  review = null; refreshFlags(); toast("No uncertain words left");
+}
+
+// ---------- speakers ----------
+function renameSpeaker(old, name) {
+  const n = segs.filter((s) => s.speaker === old).length;
+  change(() => segs.forEach((s) => { if (s.speaker === old) s.speaker = name; })); toast(`${old} is now ${name} on ${n} line${n > 1 ? "s" : ""}`);
+}
+function renameSpeakerPrompt() {
+  closeMenus(); const list = speakers(); if (!list.length) return toast("No speakers yet: detect them, or type a name on a line");
+  const old = (prompt(`Rename which speaker?\n${list.join(", ")}`, list[0]) || "").trim(); if (!old) return;
+  if (!list.includes(old)) return toast(`No speaker called ${old}`, true);
+  const name = (prompt(`New name for ${old}:`, old) || "").trim(); if (name && name !== old) renameSpeaker(old, name);
 }
 function caretAfterWord(text, k) { const re = /\S+/g; let m, n = 0; while ((m = re.exec(text))) { if (n++ === k) return m.index + m[0].length; } return text.length; }
 
@@ -384,7 +454,10 @@ $("list").addEventListener("click", (e) => {
     const t = parseT(v); if (isNaN(t)) { toast("Use a time like 1:02.500", true); return false; }
     change(() => { segs[i][chip.dataset.f] = Math.max(0, +t.toFixed(3)); }, { rerender: false }); renderRow(i); return true; });
   const a = e.target.closest("button") && e.target.closest("button").dataset.a;
-  if (a === "spk") return inlineInput(r.querySelector(".who"), segs[i].speaker || "", (v) => { change(() => { segs[i].speaker = v.trim() || undefined; }); return true; });
+  if (a === "spk") return inlineInput(r.querySelector(".who"), segs[i].speaker || "", (v) => { const old = segs[i].speaker, name = v.trim() || undefined;
+    change(() => { segs[i].speaker = name; }); const n = old && name && old !== name ? segs.filter((s) => s.speaker === old).length : 0;
+    if (n) toastActions(`Also rename ${old} to ${name} on ${n} other line${n > 1 ? "s" : ""}?`, [["Rename all", () => renameSpeaker(old, name)]]);
+    return true; });
   if (a === "retx") return retranscribe(i); if (a === "merge") return merge(i); if (a === "add") return addLine(i); if (a === "del") return delLine(i);
   if (a === "use") { change(() => { segs[i].text = segs[i].cand; delete segs[i].cand; segs[i].stale = true; }); return realign([i]); }
   if (a === "dismiss") { delete segs[i].cand; return renderRow(i); }
@@ -476,7 +549,7 @@ const saveGloss = () => { clearTimeout(glossTimer); glossTimer = setTimeout(() =
 $("gloss").addEventListener("input", (e) => { const k = e.target.dataset.k; if (k === undefined) return; glossary[k][e.target.dataset.f] = e.target.value; saveGloss(); });
 $("gloss").addEventListener("click", (e) => { if (e.target.tagName === "BUTTON") { glossary.splice(+e.target.dataset.k, 1); renderGloss(); saveGloss(); } });
 $("glossAdd").onclick = () => { glossary.push({ from: "", to: "" }); renderGloss(); $("gloss").querySelector("tr:last-child input").focus(); };
-const applyGlossary = () => replaceAll(glossary.filter((g) => g.from.trim()).map((g) => [new RegExp(`(?<![\\p{L}\\p{N}])${g.from.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "giu"), g.to]));
+const applyGlossary = () => replaceAll(glossary.filter((g) => g.from.trim()).map((g) => [termRe(g.from.trim()), g.to]));
 $("glossApply").onclick = applyGlossary;
 
 // ---------- player, caption overlay, follow ----------
@@ -503,7 +576,7 @@ function tick() {
   drawWave();
   $("playIcon").setAttribute("d", media.paused ? ICON.play : ICON.pause); $("play").setAttribute("aria-label", media.paused ? "Play" : "Pause");
 }
-function loop() { if (media && !media.paused) tick(); requestAnimationFrame(loop); }
+function loop() { if (media && !media.paused) { tick(); if (playUntil !== null && media.currentTime >= playUntil) { media.pause(); playUntil = null; } } requestAnimationFrame(loop); }
 const togglePlay = () => (media.paused ? media.play() : media.pause());
 const toggle = (id) => $(id).setAttribute("aria-pressed", String(!pressed(id)));
 const cycleSpeed = () => { const i = (SPEEDS.indexOf(media.playbackRate) + 1) % SPEEDS.length; media.playbackRate = SPEEDS[i]; $("speedBtn").textContent = SPEEDS[i] + "×"; };
@@ -535,6 +608,7 @@ function drawWave() {
   const step = [0.5, 1, 2, 5, 10, 30, 60, 300].find((s) => W / view.span * s > 80) || 600;
   ctx.fillStyle = C.muted; ctx.font = "10px Inter, system-ui";
   for (let t = Math.ceil(view.t0 / step) * step; t < view.t0 + view.span; t += step) { const x = xOf(t); ctx.fillRect(x, H - 6, 1, 6); ctx.fillText(fmt(t).replace(/\.\d+$/, ""), x + 3, H - 6); }
+  ctx.fillStyle = C.warn; shots.forEach((c) => { if (c >= view.t0 && c <= view.t0 + view.span) { const x = xOf(c); for (let y = top - 4; y < bottom + 4; y += 7) ctx.fillRect(x - 0.75, y, 1.5, 4); } }); // shot changes
   if (media) { const x = xOf(media.currentTime); ctx.fillStyle = C.play; ctx.fillRect(x - 1, 2, 2, H - 4); ctx.beginPath(); ctx.moveTo(x - 5, 2); ctx.lineTo(x + 5, 2); ctx.lineTo(x, 8); ctx.fill(); }
 }
 function roundRect(x, y, w, h, r) { ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(x, y, Math.max(0, w), h, r); else ctx.rect(x, y, Math.max(0, w), h); }
@@ -614,6 +688,20 @@ async function removeFillers() {
   } catch (e) { toast("Could not remove filler words: " + e.message, true); }
 }
 $("fillers").onclick = removeFillers;
+let shots = [];
+async function snapShots() {
+  closeMenus(); if (!P.has_video) return toast("Shot changes need a video", true); if (editing !== -1) stopEdit();
+  setStatus("Finding shot changes (reads the video once)", "busy"); const sent = snap();
+  try { const r = await (await api(`${API}/shots`, { method: "POST", body: JSON.stringify({ segments: segs }) })).json();
+    shots = r.shots; drawWave(); setStatus("Saved");
+    if (snap() !== sent) return toast("Lines changed meanwhile, run it again", true);
+    if (!r.changed) return toast(`${shots.length} shot changes found, no line needed moving`);
+    change(() => { segs = r.segments; }); toast(`${r.changed} lines moved onto ${shots.length} shot changes. Ctrl+Z to undo.`);
+  } catch (e) { toast("Could not snap to shot changes: " + e.message, true); setStatus("Saved"); }
+}
+$("shots").onclick = snapShots; $("renameSpk").onclick = renameSpeakerPrompt;
+document.querySelector("aside details").addEventListener("toggle", (e) => { // pick up terms others added to a shared glossary
+  if (e.target.open) api("editor/api/glossary").then((r) => r.json()).then((g) => { glossary = g; renderGloss(); }).catch(() => {}); });
 const showHelp = () => { closeMenus(); $("helpDlg").showModal(); };
 $("help").onclick = showHelp;
 $("undo").onclick = undo; $("redo").onclick = redo;
@@ -623,11 +711,11 @@ document.querySelectorAll(".stat").forEach((b) => { b.onclick = () => { filter =
 
 const COMMANDS = [
   ["Play or pause", "Ctrl Space", () => togglePlay()], ["Find and replace", "Ctrl F", openFind],
-  ["Next line with an issue", "Alt N", () => nextIssue()], ["Show lines with issues", "", () => { filter = "issues"; refreshFlags(); }],
+  ["Next line with an issue", "Alt N", () => nextIssue()], ["Next uncertain word (unchanged counts as checked)", "Alt U", nextUncertain], ["Show lines with issues", "", () => { filter = "issues"; refreshFlags(); }],
   ["Show lines with uncertain words", "", () => { filter = "low"; refreshFlags(); }], ["Show all lines", "", () => { filter = "all"; refreshFlags(); }],
   ["Re-transcribe the selected line", "Alt R", () => retranscribe(sel)], ["Merge the selected line with the next", "Alt M", () => merge(sel)],
   ["Add a line at the playhead", "Alt A", () => addAtPlayhead()], ["Delete the selected line", "Alt D", () => delLine(sel)],
-  ["Split long lines into subtitles", "", splitLong], ["Remove filler words (um, uh...)", "", removeFillers], ["Re-align out-of-date lines", "", alignAll], ["Detect speakers", "", diarize], ["Apply the glossary to all lines", "", applyGlossary],
+  ["Split long lines into subtitles", "", splitLong], ["Remove filler words (um, uh...)", "", removeFillers], ["Re-align out-of-date lines", "", alignAll], ["Detect speakers", "", diarize], ["Rename a speaker everywhere", "", renameSpeakerPrompt], ["Snap timings to shot changes", "", snapShots], ["Apply the glossary to all lines", "", applyGlossary],
   ["Export SRT", "", () => exportAs("srt")], ["Export WebVTT", "", () => exportAs("vtt")], ["Export ASS", "", () => exportAs("ass")],
   ["Export text", "", () => exportAs("txt")], ["Export JSON", "", () => exportAs("json")], ["Export video with burned-in subtitles", "", burn],
   ["Toggle loop", "Alt L", () => toggle("loop")], ["Toggle follow playback", "Alt W", () => toggle("follow")], ["Change speed", "Alt S", cycleSpeed],
@@ -671,7 +759,7 @@ document.addEventListener("keydown", (e) => {
     arrowright: () => setEdge(e.shiftKey ? "end" : "start", segs[sel][e.shiftKey ? "end" : "start"] + 0.1),
     i: () => setEdge("start", t), o: () => setEdge("end", t), m: () => merge(sel), a: () => addAtPlayhead(), d: () => delLine(sel),
     r: () => retranscribe(sel), l: () => toggle("loop"), w: () => toggle("follow"), s: () => { cycleSpeed(); toast("Speed " + media.playbackRate + "×"); },
-    n: nextIssue,
+    n: nextIssue, u: nextUncertain,
   };
   if (acts[k]) { e.preventDefault(); acts[k](); }
 });
@@ -680,7 +768,8 @@ document.addEventListener("keydown", (e) => {
 (async function init() {
   if (!pid) { document.body.innerHTML = "<p style='padding:24px'>No project selected. Open one from the app's Projects screen.</p>"; return; }
   try { P = await (await api(API)).json(); } catch (e) { document.body.innerHTML = `<p style="padding:24px">Could not open this project: ${esc(e.message)}</p>`; return; }
-  [peaks, glossary] = await Promise.all([api(`${API}/peaks`).then((r) => r.json()), api("editor/api/glossary").then((r) => r.json())]);
+  [peaks, glossary, shots] = await Promise.all([api(`${API}/peaks`).then((r) => r.json()), api("editor/api/glossary").then((r) => r.json()),
+    api(`${API}/shots`).then((r) => r.json()).catch(() => [])]);
   segs = P.segments; document.title = P.name + " · Caption Obvious"; $("title").textContent = P.name; $("title").title = P.name;
   $("lang").innerHTML = P.align_langs.map((l) => `<option${l === P.language ? " selected" : ""}>${l}</option>`).join("");
   const local = JSON.parse(localStorage.getItem(LS) || "null");
@@ -692,11 +781,12 @@ document.addEventListener("keydown", (e) => {
   if (P.has_video) media.addEventListener("click", togglePlay);
   ["seeked", "pause", "play", "loadedmetadata", "timeupdate"].forEach((ev) => media.addEventListener(ev, tick));
   ["seeked", "pause"].forEach((ev) => media.addEventListener(ev, savePos));
-  const pos = JSON.parse(localStorage.getItem(POS) || "null");
+  const line = new URLSearchParams(location.search).get("line"); // from a search result
+  const pos = line !== null && segs[+line] ? { sel: +line, t: segs[+line].start, jump: true } : JSON.parse(localStorage.getItem(POS) || "null");
   if (pos && segs.length) {
     sel = Math.max(0, Math.min(pos.sel | 0, segs.length - 1));
     media.addEventListener("loadedmetadata", () => { media.currentTime = Math.min(pos.t || 0, media.duration || 0); }, { once: true });
-    if (pos.t > 1) toast(`Back where you left off, at ${fmt(pos.t)}`);
+    if (pos.t > 1 && !pos.jump) toast(`Back where you left off, at ${fmt(pos.t)}`);
   }
   if (!P.has_video) $("burn").disabled = true;
   if (!P.has_parakeet) $("model").querySelector('option[value*="parakeet"]').remove();  // no NeMo (Windows)
