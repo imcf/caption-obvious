@@ -311,7 +311,7 @@ def _with_memory_fallback(media, model, language, hint, device, compute, batch_s
 
 
 def transcribe(media_files, media_path, model, language, hint, formats, device, compute, batch_size, chunk_size,
-			   beam_size, keep_loaded, save_root, split_lines=True, progress=gr.Progress()):
+			   beam_size, keep_loaded, save_root, split_lines=True, drop_fillers=True, progress=gr.Progress()):
 	"""
 	Transcribe one or many files with any model: align words, save the chosen formats and create an editor
 	project per file. A failing file is reported and the others still run.
@@ -343,6 +343,8 @@ def transcribe(media_files, media_path, model, language, hint, formats, device, 
 			continue
 		step(0.92, "Saving")
 		segments = editor_api._clean_segments(r["segments"])
+		if drop_fillers:
+			segments = editor_api.remove_fillers(segments, r["lang"] or "")
 		if split_lines:
 			segments = editor_api.resegment(segments)
 		project = {"language": r["align_lang"], "segments": segments}
@@ -491,6 +493,8 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 					formats_in = gr.CheckboxGroup(["SRT", "VTT", "TXT", "JSON"], value=["SRT", "TXT"], label="Save as")
 					split_in = gr.Checkbox(value=True, label="Subtitle-sized lines",
 										   info="Split long sentences into lines of at most 2 × 42 characters and 7 s")
+					fillers_in = gr.Checkbox(value=True, label="Remove filler words",
+										 info="Um, uh, erm, hmm, euh, äh... (the editor still has the audio)")
 					save_root_in = gr.Textbox(label="Output folder", value="outputs", lines=1)
 					with gr.Row():
 						device_in = gr.Radio(["gpu", "cpu"], value=HW["device"], label="Device",
@@ -535,7 +539,7 @@ with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:
 		free_out = gr.Markdown()
 
 	go.click(transcribe, inputs=[media_in, path_in, model_in, lang_in, hint_in, formats_in, device_in, compute_in,
-								 batch_in, chunk_in, beam_in, keep_in, save_root_in, split_in],
+								 batch_in, chunk_in, beam_in, keep_in, save_root_in, split_in, fillers_in],
 			 outputs=[text_out, stamps_out, summary_out, files_out]).then(projects_html, outputs=projects_out)
 	ex_go.click(open_existing, inputs=[ex_media, ex_path, ex_subs], outputs=ex_link).then(projects_html, outputs=projects_out)
 	refresh.click(projects_html, outputs=projects_out)

@@ -183,6 +183,59 @@ def list_projects() -> list[dict]:
 	return sorted(out, key=lambda p: -p["updated"])
 
 
+# ---------- filler words ----------
+
+# Hesitation sounds, also stretched ("ummm", "uhh", "hmmm"). Only non-words: "er" is German for "he", "em"
+# Portuguese for "in", "ah"/"oh" often carry meaning, "uh-huh"/"mhm" mean yes.
+FILLER = re.compile(r"(u+[hm]+|u+h+m+|e+r+m+|h+m+|m{2,}|e+h+m*|e+u+h+|ä+h+m*|ö+h+m*)", re.I)
+FILLER_KEEP = {"pt": {"um"}}  # real words in that language
+
+
+def remove_fillers(segments: list[dict], language: str = "") -> list[dict]:
+	"""Drop hesitation words (um, uh, erm, hmm, euh, äh...) and fix the punctuation and capitals around them.
+
+	Lines left empty are removed. Word timings of the remaining words are kept.
+
+	Parameters:
+		segments (list[dict]): Cleaned segments (see _clean_segments).
+		language (str): Language code, to keep fillers that are real words there.
+
+	Returns:
+		list[dict]: New segments without filler words.
+	"""
+	keep = FILLER_KEEP.get(language, set())
+	out = []
+	for s in segments:
+		tokens = s.get("words") or [{"word": t} for t in s["text"].split()]
+		words: list[dict] = []
+		cap = False
+		for w in tokens:
+			core = w["word"].strip(".,;:!?…¿¡\"'«»-—").lower()
+			if not FILLER.fullmatch(core) or core in keep:
+				w = dict(w)
+				if cap:  # "Um, so we" -> "So we"
+					w["word"] = w["word"][:1].upper() + w["word"][1:]
+					cap = False
+				words.append(w)
+				continue
+			word = w["word"].rstrip("\"'»")
+			# "so, uh." -> "so." (a trailing "..." is hesitation, not the end of a sentence)
+			if word[-1:] in ".?!" and not word.endswith("..") and words and words[-1]["word"][-1:] not in ".?!…":
+				words[-1]["word"] = words[-1]["word"].rstrip(",;:") + word[-1]
+			cap = cap or w["word"][:1].isupper()
+		if len(words) == len(tokens):
+			out.append(s)
+			continue
+		if not words:
+			continue
+		starts = [w["start"] for w in words if "start" in w]
+		ends = [w["end"] for w in words if "end" in w]
+		out.append({**s, "text": " ".join(w["word"] for w in words),
+					"start": starts[0] if starts else s["start"], "end": ends[-1] if ends else s["end"],
+					"words": words if s.get("words") else []})
+	return out
+
+
 # ---------- subtitle-sized lines ----------
 
 def resegment(segments: list[dict], max_chars: int = 84, max_dur: float = 7.0) -> list[dict]:

@@ -3,7 +3,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from caption_obvious.editor import _clean_segments, _time, export, import_subtitles, resegment
+from caption_obvious.editor import _clean_segments, _time, export, import_subtitles, remove_fillers, resegment
 
 project = {"language": "es", "segments": _clean_segments([
 	{"start": 1, "end": 2.5, "text": "Hola qué tal", "speaker": "SPEAKER_00",
@@ -36,5 +36,26 @@ assert [w for p in pieces[:-1] for w in p["words"]] == words, "words lost or reo
 assert all(len(p["text"]) <= 84 and p["end"] - p["start"] <= 7 and p["speaker"] == "A" for p in pieces[:-1]), pieces
 assert pieces[-1]["text"] == "short" and len(pieces) > 2
 assert all(b["start"] - a["end"] >= 0.079 for a, b in zip(pieces, pieces[1:])), "extended ends must leave a 2-frame gap"
+
+# remove_fillers: hesitations go, punctuation and capitals are fixed, real words stay
+def seg(text):
+	ws = [{"word": w, "start": i, "end": i + 0.5} for i, w in enumerate(text.split())]
+	return {"start": 0, "end": len(ws), "text": text, "words": ws}
+
+
+def clean(text, lang="en"):
+	return [s["text"] for s in remove_fillers([seg(text)], lang)]
+
+
+assert clean("Um, so we, uh, went there. Hmm.") == ["So we, went there."]
+assert clean("It was, uhm... fine") == ["It was, fine"]  # "..." is not a full stop
+assert clean("Uh-huh, mhm, I agree") == ["Uh-huh, mhm, I agree"]  # these mean yes
+assert clean("Euh, je pense, euh, que oui", "fr") == ["Je pense, que oui"]
+assert clean("Ähm, er kommt", "de") == ["Er kommt"]  # "er" is a word in German
+assert clean("Comprei um carro", "pt") == ["Comprei um carro"]
+assert clean("Mmm. Uhh.") == []
+s = remove_fillers([seg("Um so")])[0]
+assert s["start"] == 1 and [w["word"] for w in s["words"]] == ["So"], s
+assert remove_fillers([{"start": 0, "end": 2, "text": "uh hello", "words": []}])[0]["text"] == "hello"
 
 print("ok")
