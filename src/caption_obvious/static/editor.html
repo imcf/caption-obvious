@@ -137,6 +137,7 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
       </select></label>
       <hr>
       <button id="splitLong">Split long lines into subtitles</button>
+      <button id="fillers">Remove filler words</button>
       <button id="alignAll">Re-align out-of-date lines</button>
       <button id="diarize">Detect speakers</button>
       <hr>
@@ -289,6 +290,11 @@ async function save() {
   saving = false; if (pending) { pending = false; save(); }
 }
 function setStatus(t, kind) { const s = $("status"); s.textContent = t; s.className = kind || ""; }
+// where you were (line and playhead), per project, so reopening continues there
+const POS = `subed-pos:${pid}`;
+function savePos() { if (media && segs.length) localStorage.setItem(POS, JSON.stringify({ t: media.currentTime, sel })); }
+window.addEventListener("pagehide", savePos);
+document.addEventListener("visibilitychange", () => { if (document.hidden) savePos(); });
 window.addEventListener("beforeunload", (e) => { if (localStorage.getItem(LS)) { save(); e.preventDefault(); } });
 
 // ---------- transcript ----------
@@ -350,7 +356,7 @@ function markSel(scroll = true) {
   if (scroll && rowEl(sel)) rowEl(sel).scrollIntoView({ block: "center", behavior: "smooth" });
 }
 function select(i, seek = true, scroll = true) {
-  if (i < 0 || i >= segs.length) return; if (editing !== -1 && editing !== i) stopEdit(); sel = i; markSel(scroll);
+  if (i < 0 || i >= segs.length) return; if (editing !== -1 && editing !== i) stopEdit(); sel = i; markSel(scroll); savePos();
   if (seek && media) media.currentTime = segs[i].start; drawWave();
 }
 function startEdit(i, caret) {
@@ -598,6 +604,16 @@ async function splitLong() {
   } catch (e) { toast("Could not split: " + e.message, true); }
 }
 $("splitLong").onclick = splitLong;
+async function removeFillers() {
+  closeMenus(); if (editing !== -1) stopEdit();
+  try { const out = await (await api("editor/api/fillers", { method: "POST", body: JSON.stringify({ segments: segs, language: $("lang").value }) })).json();
+    const n = (list) => list.reduce((a, s) => a + s.text.split(/\s+/).filter(Boolean).length, 0), gone = n(segs) - n(out);
+    if (!gone) return toast("No filler words found");
+    change(() => { segs = out; });
+    toast(`Removed ${gone} filler word${gone > 1 ? "s" : ""}. Ctrl+Z to undo.`);
+  } catch (e) { toast("Could not remove filler words: " + e.message, true); }
+}
+$("fillers").onclick = removeFillers;
 const showHelp = () => { closeMenus(); $("helpDlg").showModal(); };
 $("help").onclick = showHelp;
 $("undo").onclick = undo; $("redo").onclick = redo;
@@ -611,7 +627,7 @@ const COMMANDS = [
   ["Show lines with uncertain words", "", () => { filter = "low"; refreshFlags(); }], ["Show all lines", "", () => { filter = "all"; refreshFlags(); }],
   ["Re-transcribe the selected line", "Alt R", () => retranscribe(sel)], ["Merge the selected line with the next", "Alt M", () => merge(sel)],
   ["Add a line at the playhead", "Alt A", () => addAtPlayhead()], ["Delete the selected line", "Alt D", () => delLine(sel)],
-  ["Split long lines into subtitles", "", splitLong], ["Re-align out-of-date lines", "", alignAll], ["Detect speakers", "", diarize], ["Apply the glossary to all lines", "", applyGlossary],
+  ["Split long lines into subtitles", "", splitLong], ["Remove filler words (um, uh...)", "", removeFillers], ["Re-align out-of-date lines", "", alignAll], ["Detect speakers", "", diarize], ["Apply the glossary to all lines", "", applyGlossary],
   ["Export SRT", "", () => exportAs("srt")], ["Export WebVTT", "", () => exportAs("vtt")], ["Export ASS", "", () => exportAs("ass")],
   ["Export text", "", () => exportAs("txt")], ["Export JSON", "", () => exportAs("json")], ["Export video with burned-in subtitles", "", burn],
   ["Toggle loop", "Alt L", () => toggle("loop")], ["Toggle follow playback", "Alt W", () => toggle("follow")], ["Change speed", "Alt S", cycleSpeed],
@@ -675,9 +691,16 @@ document.addEventListener("keydown", (e) => {
   $("player").prepend(media); $("player").classList.toggle("audio", !P.has_video);
   if (P.has_video) media.addEventListener("click", togglePlay);
   ["seeked", "pause", "play", "loadedmetadata", "timeupdate"].forEach((ev) => media.addEventListener(ev, tick));
+  ["seeked", "pause"].forEach((ev) => media.addEventListener(ev, savePos));
+  const pos = JSON.parse(localStorage.getItem(POS) || "null");
+  if (pos && segs.length) {
+    sel = Math.max(0, Math.min(pos.sel | 0, segs.length - 1));
+    media.addEventListener("loadedmetadata", () => { media.currentTime = Math.min(pos.t || 0, media.duration || 0); }, { once: true });
+    if (pos.t > 1) toast(`Back where you left off, at ${fmt(pos.t)}`);
+  }
   if (!P.has_video) $("burn").disabled = true;
   if (!P.has_parakeet) $("model").querySelector('option[value*="parakeet"]').remove();  // no NeMo (Windows)
-  renderList(); renderGloss(); setStatus("Saved"); drawWave(); loop();
+  renderList(); markSel(true); renderGloss(); setStatus("Saved"); drawWave(); loop();
 })();
 </script>
 </body>

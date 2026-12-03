@@ -462,6 +462,10 @@ def attach(app: FastAPI) -> None:
 		result = whisperx.assign_word_speakers(turns, {"segments": [dict(s) for s in segs]})
 		return _clean_segments(result["segments"])
 
+	@app.post("/editor/api/fillers")
+	def fillers_route(body: dict = Body(...)):
+		return remove_fillers(_clean_segments(body.get("segments", [])), str(body.get("language", "")))
+
 	@app.post("/editor/api/resegment")
 	def resegment_route(body: dict = Body(...)):
 		max_chars = max(20, min(int(body.get("max_chars", 84)), 400))
