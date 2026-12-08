@@ -592,7 +592,6 @@ footer { display: none !important; }
 .co-header { display: flex; align-items: center; gap: 14px; padding: 6px 2px 2px; }
 .co-header h1 { font-size: 24px; margin: 0; letter-spacing: -0.02em; }
 .co-header h1 span { color: var(--color-accent); }
-.co-header p { margin: 2px 0 0; color: var(--body-text-color-subdued); font-size: 14px; }
 .co-hw { margin-left: auto; font-size: 12px; padding: 4px 10px; border-radius: 999px;
 	border: 1px solid var(--border-color-primary); color: var(--body-text-color-subdued); white-space: nowrap; }
 .co-stats { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--body-text-color-subdued); }
@@ -624,7 +623,7 @@ footer { display: none !important; }
 """
 HEADER = f"""<div class="co-header">
 <img src="data:image/svg+xml;base64,{base64.b64encode(editor_api.LOGO.read_bytes()).decode()}" width="48" height="48" alt="">
-<div><h1>Caption <span>Obvious</span></h1><p>It says what everyone said. Then you fix it.</p></div>
+<div><h1>Caption <span>Obvious</span></h1></div>
 <span class="co-hw" title="Detected hardware">{html.escape(HW["label"])}</span></div>"""
 
 with gr.Blocks(title="Caption Obvious", theme=THEME, css=CSS) as demo:

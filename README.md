@@ -1,6 +1,6 @@
 # Caption Obvious
 
-![Caption Obvious logo: a parrot wearing headphones](docs/logo.svg)
+<img src="docs/logo.svg" width="180" alt="Caption Obvious logo: a parrot wearing headphones">
 
 A browser-based tool to transcribe audio and video files and to correct
 the subtitles while the video plays. It runs
