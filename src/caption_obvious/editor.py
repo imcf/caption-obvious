@@ -35,6 +35,7 @@ from .utils import alignments2subtitles, float_to_time_str, srt_to_rows
 PROJECTS = Path("outputs") / "editor"
 DEFAULT_GLOSSARY = Path("configs") / "glossary.json"
 PAGE = Path(__file__).resolve().parent / "static" / "editor.html"
+LOGO = PAGE.with_name("logo.svg")
 PEAKS_PER_SEC = 50
 SAMPLE_RATE = 16000
 # languages with a default word-alignment model in whisperx
@@ -674,6 +675,10 @@ def attach(app: FastAPI) -> None:
 	@app.get("/editor")
 	def page():
 		return FileResponse(PAGE, media_type="text/html")
+
+	@app.get("/editor/logo.svg")
+	def logo_route():
+		return FileResponse(LOGO, media_type="image/svg+xml")
 
 	@app.get("/editor/api/projects")
 	def projects():

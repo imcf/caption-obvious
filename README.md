@@ -1,6 +1,6 @@
 # Caption Obvious
 
-![Caption Obvious logo: a speech bubble with subtitle lines](docs/logo.svg)
+![Caption Obvious logo: a parrot wearing headphones](docs/logo.svg)
 
 A browser-based tool to transcribe audio and video files and to correct
 the subtitles while the video plays. It runs

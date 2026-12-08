@@ -14,6 +14,7 @@ import whisperx
 sys.stdout = _stdout
 
 import argparse
+import base64
 import gc
 import html
 import re
@@ -622,8 +623,7 @@ footer { display: none !important; }
 #co-go { font-size: 16px; min-height: 48px; }
 """
 HEADER = f"""<div class="co-header">
-<svg width="38" height="38" viewBox="0 0 48 48" aria-hidden="true"><path d="M8 6h32a6 6 0 0 1 6 6v18a6 6 0 0 1-6 6H20l-8 8v-8H8a6 6 0 0 1-6-6V12a6 6 0 0 1 6-6z" fill="#f97316"/>
-<rect x="9" y="15" width="28" height="4" rx="2" fill="#111418"/><rect x="9" y="23" width="17" height="4" rx="2" fill="#111418"/><rect x="29" y="23" width="9" height="4" rx="2" fill="#fde047"/></svg>
+<img src="data:image/svg+xml;base64,{base64.b64encode(editor_api.LOGO.read_bytes()).decode()}" width="48" height="48" alt="">
 <div><h1>Caption <span>Obvious</span></h1><p>It says what everyone said. Then you fix it.</p></div>
 <span class="co-hw" title="Detected hardware">{html.escape(HW["label"])}</span></div>"""
 
@@ -771,7 +771,8 @@ def main() -> None:
 	print(MSG["creating_interface"])
 	editor_api.ALLOW_LOCAL_PATHS = not args.share  # never let a shared link read arbitrary files by path
 	demo.launch(inbrowser=args.autolaunch, share=args.share,
-				server_name="0.0.0.0" if os.path.exists("/.dockerenv") else None, prevent_thread_lock=True)
+				server_name="0.0.0.0" if os.path.exists("/.dockerenv") else None, prevent_thread_lock=True,
+				favicon_path=str(editor_api.LOGO))
 	editor_api.attach(demo.app)  # the subtitle editor page lives at /editor
 	demo.block_thread()
 
