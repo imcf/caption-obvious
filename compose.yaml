@@ -1,0 +1,22 @@
+services:
+  caption-obvious:
+    build: .
+    ports:
+      - "7860:7860"
+    volumes:
+      - ./outputs:/app/outputs
+      - ./configs:/app/configs
+      - caption_obvious_cache:/cache
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - CAPTION_OBVIOUS_GLOSSARY=${CAPTION_OBVIOUS_GLOSSARY:-}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  caption_obvious_cache:

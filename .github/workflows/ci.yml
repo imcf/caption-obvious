@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg for media pipeline tests (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Install ffmpeg for media pipeline tests (macOS)
+        if: runner.os == 'macOS'
+        run: command -v ffmpeg >/dev/null || brew install ffmpeg
+
+      - name: Install ffmpeg for media pipeline tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install -y ffmpeg
+            "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Install lightweight test dependencies
+        run: python -m pip install --upgrade pip pytest fastapi httpx numpy
+
+      - name: Syntax check Python files
+        shell: bash
+        run: python -m py_compile src/caption_obvious/*.py tests/*.py
+
+      - name: Check editor.html JavaScript syntax
+        shell: bash
+        run: |
+          python - << 'EOF'
+          import os, re, subprocess, tempfile
+          from pathlib import Path
+          html = Path("src/caption_obvious/static/editor.html").read_text(encoding="utf-8")
+          js = re.search(r"<script>(.*)</script>", html, re.S).group(1)
+          with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as f:
+              f.write(js)
+              path = f.name
+          try:
+              subprocess.run(["node", "--check", path], check=True)
+          finally:
+              os.unlink(path)
+          EOF
+
+      - name: Run unit, FastAPI, CLI and real ffmpeg tests
+        shell: bash
+        env:
+          PYTHONPATH: src
+          PYTHONUTF8: "1"
+        run: |
+          pytest -v tests/test_features.py
+          python -c "import tests.test_features, runpy; runpy.run_path('tests/test_subtitles.py', run_name='__main__')"
+          python -m caption_obvious transcribe --help
+
+  pixi-env-smoke:
+    name: Full pixi install (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          pixi-version: latest
+      - name: Install locked pixi environment and run full test task
+        run: |
+          pixi install --locked
+          pixi run test
