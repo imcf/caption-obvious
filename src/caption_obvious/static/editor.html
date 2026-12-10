@@ -58,7 +58,7 @@ aside { border-right:1px solid var(--line); padding:14px; overflow:auto; display
 #player.audio #cap { position:static; padding-top:10px; }
 #cap .c { background:rgba(10,12,16,.82); color:#fff; padding:3px 10px; border-radius:6px; font-size:clamp(14px, 1.9vw, 22px); line-height:1.65;
   box-decoration-break:clone; -webkit-box-decoration-break:clone; }
-#cap .w.now { color:#fde047; } #cap .spk { color:#93c5fd; font-size:.8em; }
+#cap .w.now { color:#fde047; } #cap .spk { color:#93c5fd; font-size:.8em; } #cap .cap-tr { display:block; color:#fde68a; font-size:.9em; margin-top:2px; }
 .transport { display:flex; align-items:center; gap:4px; }
 #time { font-size:13px; margin:0 6px; } #time small { color:var(--faint); }
 .toggle[aria-pressed=true] { color:var(--accent); background:var(--accent-soft); }
@@ -97,6 +97,9 @@ summary { cursor:pointer; font-weight:500; } summary small { color:var(--muted);
 .txt .w { border-radius:4px; } .txt .lo { background:var(--bad-soft); } .txt .mid { background:var(--warn-soft); }
 .txt .now { box-shadow:0 2px 0 var(--accent); } .txt.stale { color:var(--muted); }
 .row textarea { width:100%; font-size:15px; line-height:1.7; resize:none; overflow:hidden; padding:1px 4px; margin-left:-5px; border-color:var(--accent); }
+.tr { width:100%; margin-top:4px; padding:3px 7px; font-size:13px; color:var(--muted); border-style:dashed; }
+.tr:focus { color:var(--text); border-style:solid; }
+#title { cursor:pointer; }
 .cand { grid-column:3; display:flex; gap:8px; align-items:center; font-size:13px; background:var(--accent-soft); border-radius:8px; padding:6px 10px; }
 .cand span { flex:1; }
 /* timeline */
@@ -144,9 +147,17 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
       <button id="splitLong">Split long lines into subtitles</button>
       <button id="fillers">Remove filler words</button>
       <button id="alignAll">Re-align out-of-date lines</button>
+      <button id="shiftBtn">Shift timings (±s)…</button>
+      <button id="alignScriptBtn">Align a plain-text script…</button>
       <button id="diarize">Detect speakers</button>
       <button id="renameSpk">Rename a speaker everywhere</button>
       <button id="shots">Snap timings to shot changes</button>
+      <hr>
+      <label>Bilingual translation lines <input id="bilingualToggle" type="checkbox"></label>
+      <button id="translateAllBtn">Translate all to English (Whisper)</button>
+      <hr>
+      <button id="renameProjBtn">Rename project…</button>
+      <button id="deleteProjBtn" style="color:var(--bad)">Delete project…</button>
       <hr>
       <button id="help">Keyboard shortcuts <span class="hint">?</span></button>
     </div>
@@ -162,7 +173,15 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
       <hr>
       <label>Max characters per line <input id="maxlen" type="number" min="20" max="80" value="42" style="width:6ch"></label>
       <label>Include speaker names <input id="spkExport" type="checkbox"></label>
+      <label>Color speakers (ASS) <input id="spkColors" type="checkbox"></label>
+      <label>Include translations <input id="biExport" type="checkbox"></label>
+      <label>Burn-in style <select id="burnStyle">
+        <option value="default">Default outline</option><option value="box">Dark box</option>
+        <option value="minimal">Minimal</option><option value="large">Large</option>
+      </select></label>
+      <label>Position <select id="burnPos"><option value="bottom">Bottom</option><option value="top">Top</option></select></label>
       <hr>
+      <button id="mux">Video with soft subtitles <span class="hint">MP4 · instant</span></button>
       <button id="burn">Video with burned-in subtitles <span class="hint">MP4</span></button>
     </div>
   </div>
@@ -202,6 +221,15 @@ dialog::backdrop { background:rgba(0,0,0,.45); backdrop-filter:blur(2px); }
 </main>
 <footer><div id="wavewrap"><canvas id="wave" aria-label="Waveform: click to seek, drag a line edge to retime, Ctrl+wheel to zoom"></canvas></div></footer>
 <dialog id="palette" aria-label="Command palette"><input id="palIn" placeholder="Type an action" aria-label="Action"><ul id="palList" role="listbox"></ul></dialog>
+<dialog id="scriptDlg" aria-label="Align plain-text script">
+  <h3 style="margin:0 0 6px">Align a plain-text script</h3>
+  <p style="margin:0 0 10px;font-size:13px;color:var(--muted)">Paste the spoken text (e.g. voiceover script or lecture notes). Word alignment will time every line to the audio.</p>
+  <textarea id="scriptIn" rows="8" style="width:min(480px,80vw);margin-bottom:12px" placeholder="Paste script text here…"></textarea>
+  <div style="display:flex;justify-content:flex-end;gap:8px">
+    <button id="scriptCancel" class="line" type="button">Cancel</button>
+    <button id="scriptGo" class="solid" type="button">Align to audio</button>
+  </div>
+</dialog>
 <dialog id="helpDlg">
   <h3 style="margin:0 0 4px">Keyboard shortcuts</h3>
   <p style="margin:0 0 12px;font-size:13px;color:var(--muted)">On a Mac, use <kbd>⌥</kbd> for <kbd>Alt</kbd> and <kbd>⌘</kbd> for <kbd>Ctrl</kbd>.</p>
@@ -230,7 +258,7 @@ const $ = (id) => document.getElementById(id);
 const pid = new URLSearchParams(location.search).get("p");
 const API = `editor/api/p/${pid}`;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
-let P = null, segs = [], peaks = { rate: 50, data: [] }, glossary = [];
+let P = null, segs = [], peaks = { rate: 50, data: [] }, glossary = [], bilingualMode = false;
 let sel = 0, act = -1, media = null, filter = "all", editing = -1;
 let undoStack = [], redoStack = [], typingSnap = null;
 const view = { t0: 0, span: 15 };
@@ -325,6 +353,7 @@ function textHTML(s) {
 function rowHTML(s, i) {
   const who = s.speaker ? esc(s.speaker) : `Line ${i + 1}`;
   const body = editing === i ? `<textarea rows="1" aria-label="Text of line ${i + 1}">${esc(s.text)}</textarea>` : textHTML(s);
+  const tr = bilingualMode ? `<input class="tr" data-tr="${i}" value="${esc(s.translation || "")}" placeholder="Translation…" aria-label="Translation of line ${i + 1}">` : "";
   return `<span class="dot"></span>
   <button class="av ${spkClass(s.speaker)}" data-a="spk" title="Set speaker" aria-label="Speaker of line ${i + 1}">${s.speaker ? initials(s.speaker) : i + 1}</button>
   <div><div class="head">
@@ -337,7 +366,7 @@ function rowHTML(s, i) {
       <button data-a="merge" title="Merge with next (Alt+M)" aria-label="Merge with next">${ROW_ICONS.merge}</button>
       <button data-a="add" title="Add a line after (Alt+A)" aria-label="Add line">${ROW_ICONS.add}</button>
       <button data-a="del" title="Delete (Alt+D)" aria-label="Delete line">${ROW_ICONS.del}</button>
-    </span></div>${body}</div>
+    </span></div>${body}${tr}</div>
   ${s.cand !== undefined ? `<div class="cand"><span><b>${esc($("model").selectedOptions[0].text)}:</b> ${esc(s.cand || "(nothing heard)")}</span><button class="line" data-a="use">Use</button><button data-a="dismiss">Dismiss</button></div>` : ""}`;
 }
 function renderList() {
@@ -444,6 +473,10 @@ function renameSpeakerPrompt() {
 function caretAfterWord(text, k) { const re = /\S+/g; let m, n = 0; while ((m = re.exec(text))) { if (n++ === k) return m.index + m[0].length; } return text.length; }
 
 $("list").addEventListener("input", (e) => {
+  if (e.target.dataset && e.target.dataset.tr !== undefined) {
+    const s = segs[+e.target.dataset.tr]; if (!s) return;
+    const val = e.target.value; s.translation = val || undefined; dirty(); return;
+  }
   if (e.target.tagName !== "TEXTAREA") return; const r = e.target.closest(".row"), s = segs[+r.dataset.i];
   if (typingSnap) { pushHistory(typingSnap); typingSnap = null; }
   s.text = e.target.value; s.stale = true; fitEditor(); refreshFlags(); dirty(); drawWave();
@@ -572,7 +605,8 @@ function tick() {
   if (s) {
     const wi = s.stale ? -1 : s.words.findIndex((w) => w.start !== undefined && w.start <= t && t < (w.end ?? w.start + 0.3));
     const body = !s.stale && s.words.length ? s.words.map((w, k) => `<span class="w${k === wi ? " now" : ""}">${esc(w.word)}</span>`).join(" ") : esc(s.text);
-    cap.innerHTML = `<span class="c">${s.speaker ? `<span class="spk">${esc(s.speaker)}: </span>` : ""}${body}</span>`;
+    const trLine = bilingualMode && s.translation ? `<span class="cap-tr">${esc(s.translation)}</span>` : "";
+    cap.innerHTML = `<span class="c">${s.speaker ? `<span class="spk">${esc(s.speaker)}: </span>` : ""}${body}${trLine}</span>`;
     const r = rowEl(a); if (r) r.querySelectorAll(".txt .w").forEach((el) => el.classList.toggle("now", +el.dataset.k === wi));
   } else cap.innerHTML = "";
   // while playing: follow if switched on; after a jump (selecting a line, restoring): always bring the playhead into view
@@ -649,7 +683,7 @@ function menu(btnId, menuId) {
 function closeMenus() { document.querySelectorAll(".menu").forEach((m) => { m.hidden = true; }); document.querySelectorAll("[aria-haspopup]").forEach((b) => b.setAttribute("aria-expanded", "false")); }
 document.addEventListener("click", closeMenus);
 menu("moreBtn", "moreMenu"); menu("exportBtn", "exportMenu");
-const exportQuery = () => `speakers=${$("spkExport").checked}&max_len=${MAXLEN()}`;
+const exportQuery = () => `speakers=${$("spkExport").checked}&max_len=${MAXLEN()}&style=${encodeURIComponent($("burnStyle").value)}&position=${encodeURIComponent($("burnPos").value)}&speaker_colors=${$("spkColors").checked}&bilingual=${$("biExport").checked}`;
 async function exportAs(fmt) { closeMenus(); await save(); location.href = `${API}/export?fmt=${fmt}&${exportQuery()}`; }
 document.querySelectorAll("#exportMenu [data-fmt]").forEach((b) => { b.onclick = () => exportAs(b.dataset.fmt); });
 async function burn() {
@@ -659,7 +693,84 @@ async function burn() {
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = P.name.replace(/\.[^.]+$/, "") + "_subtitled.mp4"; a.click(); setStatus("Saved");
   } catch (e) { toast("Rendering failed: " + e.message, true); setStatus("Saved"); }
 }
-$("burn").onclick = burn;
+async function muxSoft() {
+  closeMenus(); if (!P.has_video) return toast("This project has no video", true);
+  await save(); setStatus("Embedding soft subtitles", "busy");
+  try { const r = await api(`${API}/mux?${exportQuery()}`, { method: "POST" }); const blob = await r.blob();
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = P.name.replace(/\.[^.]+$/, "") + "_softsub.mp4"; a.click(); setStatus("Saved");
+    toast("Soft subtitles embedded without re-encoding");
+  } catch (e) { toast("Embedding failed: " + e.message, true); setStatus("Saved"); }
+}
+$("burn").onclick = burn; $("mux").onclick = muxSoft;
+
+async function shiftTimings() {
+  closeMenus(); if (editing !== -1) stopEdit();
+  const raw = prompt("Shift timings by how many seconds? (e.g. +0.5 or -0.25):", "0.5");
+  if (raw === null) return;
+  const offset = parseFloat(raw);
+  if (!isFinite(offset) || offset === 0) return toast("Enter a non-zero number of seconds", true);
+  const fromCur = segs.length > 1 && sel > 0 && confirm(`Shift only from line ${sel + 1} onward?\n(Cancel = shift all lines)`);
+  try {
+    const out = await (await api("editor/api/shift", { method: "POST", body: JSON.stringify({ segments: segs, offset, from_index: fromCur ? sel : 0 }) })).json();
+    change(() => { segs = out; });
+    toast(`Shifted ${fromCur ? `from line ${sel + 1}` : "all lines"} by ${offset > 0 ? "+" : ""}${offset} s. Ctrl+Z to undo.`);
+  } catch (e) { toast("Could not shift timings: " + e.message, true); }
+}
+$("shiftBtn").onclick = shiftTimings;
+
+function openScriptDialog() { closeMenus(); $("scriptIn").value = ""; $("scriptDlg").showModal(); $("scriptIn").focus(); }
+$("alignScriptBtn").onclick = openScriptDialog;
+$("scriptCancel").onclick = () => $("scriptDlg").close();
+$("scriptGo").onclick = async () => {
+  const text = $("scriptIn").value.trim(); if (!text) return toast("Paste a script first", true);
+  $("scriptDlg").close(); setStatus("Aligning script to audio", "busy");
+  try {
+    const out = await (await api(`${API}/align-script`, { method: "POST", body: JSON.stringify({ text, language: $("lang").value }) })).json();
+    change(() => { segs = out; }); setStatus("Saved");
+    toast(`Aligned script into ${out.length} timed lines. Ctrl+Z to undo.`);
+  } catch (e) { toast("Script alignment failed: " + e.message, true); setStatus("Saved"); }
+};
+
+function toggleBilingual(on) {
+  bilingualMode = on !== undefined ? on : !bilingualMode;
+  $("bilingualToggle").checked = bilingualMode;
+  if (bilingualMode) $("biExport").checked = true;
+  renderList(); tick();
+}
+$("bilingualToggle").onchange = (e) => toggleBilingual(e.target.checked);
+
+async function translateAll() {
+  closeMenus(); if (!segs.length) return; if (editing !== -1) stopEdit();
+  setStatus("Translating lines to English", "busy"); toast("Translating all lines with Whisper…");
+  try {
+    const out = await (await api(`${API}/translate`, { method: "POST", body: JSON.stringify({ segments: segs, model: $("model").value }) })).json();
+    change(() => { segs = out; }); toggleBilingual(true); setStatus("Saved");
+    toast("Translated lines to English. Ctrl+Z to undo.");
+  } catch (e) { toast("Translation failed: " + e.message, true); setStatus("Saved"); }
+}
+$("translateAllBtn").onclick = translateAll;
+
+async function renameProjectPrompt() {
+  closeMenus();
+  const name = (prompt("New project name:", P.name) || "").trim();
+  if (!name || name === P.name) return;
+  try {
+    const res = await (await api(API, { method: "PATCH", body: JSON.stringify({ name }) })).json();
+    P.name = res.name; document.title = P.name + " · Caption Obvious"; $("title").textContent = P.name; $("title").title = P.name;
+    toast(`Renamed to “${P.name}”`);
+  } catch (e) { toast("Rename failed: " + e.message, true); }
+}
+async function deleteProjectPrompt() {
+  closeMenus();
+  if (!confirm(`Delete project “${P.name}” and its files permanently?`)) return;
+  try {
+    await api(API, { method: "DELETE" });
+    localStorage.removeItem(LS); localStorage.removeItem(POS);
+    location.href = "/?tab=projects";
+  } catch (e) { toast("Delete failed: " + e.message, true); }
+}
+$("renameProjBtn").onclick = renameProjectPrompt; $("deleteProjBtn").onclick = deleteProjectPrompt;
+$("title").onclick = renameProjectPrompt;
 async function diarize() {
   closeMenus(); const n = prompt("Number of speakers (leave empty to detect automatically):", ""); if (n === null) return;
   setStatus("Detecting speakers", "busy"); await save();
@@ -719,9 +830,11 @@ const COMMANDS = [
   ["Show lines with uncertain words", "", () => { filter = "low"; refreshFlags(); }], ["Show all lines", "", () => { filter = "all"; refreshFlags(); }],
   ["Re-transcribe the selected line", "Alt R", () => retranscribe(sel)], ["Merge the selected line with the next", "Alt M", () => merge(sel)],
   ["Add a line at the playhead", "Alt A", () => addAtPlayhead()], ["Delete the selected line", "Alt D", () => delLine(sel)],
-  ["Split long lines into subtitles", "", splitLong], ["Remove filler words (um, uh...)", "", removeFillers], ["Re-align out-of-date lines", "", alignAll], ["Detect speakers", "", diarize], ["Rename a speaker everywhere", "", renameSpeakerPrompt], ["Snap timings to shot changes", "", snapShots], ["Apply the glossary to all lines", "", applyGlossary],
+  ["Split long lines into subtitles", "", splitLong], ["Remove filler words (um, uh...)", "", removeFillers], ["Re-align out-of-date lines", "", alignAll], ["Shift timings (±s)", "", shiftTimings], ["Align a plain-text script", "", openScriptDialog], ["Detect speakers", "", diarize], ["Rename a speaker everywhere", "", renameSpeakerPrompt], ["Snap timings to shot changes", "", snapShots], ["Apply the glossary to all lines", "", applyGlossary],
+  ["Toggle bilingual translation lines", "", () => toggleBilingual()], ["Translate all lines to English (Whisper)", "", translateAll],
   ["Export SRT", "", () => exportAs("srt")], ["Export WebVTT", "", () => exportAs("vtt")], ["Export ASS", "", () => exportAs("ass")],
-  ["Export text", "", () => exportAs("txt")], ["Export JSON", "", () => exportAs("json")], ["Export video with burned-in subtitles", "", burn],
+  ["Export text", "", () => exportAs("txt")], ["Export JSON", "", () => exportAs("json")], ["Export video with soft subtitles (instant)", "", muxSoft], ["Export video with burned-in subtitles", "", burn],
+  ["Rename project", "", renameProjectPrompt], ["Delete project", "", deleteProjectPrompt],
   ["Toggle loop", "Alt L", () => toggle("loop")], ["Toggle follow playback", "Alt W", () => toggle("follow")], ["Change speed", "Alt S", cycleSpeed],
   ["Undo", "Ctrl Z", undo], ["Redo", "Ctrl Shift Z", redo], ["Keyboard shortcuts", "?", showHelp],
 ];
@@ -794,7 +907,8 @@ document.addEventListener("keydown", (e) => {
     requestAnimationFrame(() => { if (rowEl(sel)) rowEl(sel).scrollIntoView({ block: "center" }); });
     if (pos.t > 1 && !pos.jump) toast(`Back where you left off, at ${fmt(pos.t)}`);
   }
-  if (!P.has_video) $("burn").disabled = true;
+  if (!P.has_video) { $("burn").disabled = true; $("mux").disabled = true; }
+  if (segs.some((s) => s.translation)) { bilingualMode = true; $("bilingualToggle").checked = true; $("biExport").checked = true; }
   if (!P.has_parakeet) $("model").querySelector('option[value*="parakeet"]').remove();  // no NeMo (Windows)
   renderList(); markSel(false); renderGloss(); setStatus("Saved"); drawWave(); loop();
 })();
