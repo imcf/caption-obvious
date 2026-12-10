@@ -39,10 +39,16 @@ from whisperx.vads import Pyannote
 # except ModuleNotFoundError:
 # 	from whisperx.vads.pyannote import VoiceActivitySegmentation
 from transformers import WhisperProcessor, WhisperForConditionalGeneration
+import gc
 import importlib.util
 import os
 import sys
+import threading
 import time
+
+if sys.platform == "darwin":
+	# Allow PyTorch MPS to fall back to CPU automatically for ops not yet implemented on Metal
+	os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 from typing import List, Optional, Collection, Dict, Any, Union
 import numpy as np
 from .config import MSG, MODELS_DIR
@@ -75,7 +81,7 @@ class CustomWhisper():
 		self.beam_size = beam_size
 		self.model.to(device)
 		
-	def _transcribe_segments(self, audio_batches, language):
+	def _transcribe_segments(self, audio_batches, language, task="transcribe"):
 		transcriptions = []
 		for audio_batch in audio_batches:
 			input_features = self.processor(
@@ -92,7 +98,7 @@ class CustomWhisper():
 				padding = torch.zeros((input_features.shape[0], input_features.shape[1], padding_length), device=self.device, dtype=self.compute_type)
 				input_features = torch.cat([input_features, padding], dim=2)
 
-			predicted_ids = self.model.generate(input_features, language=language, num_beams=self.beam_size)
+			predicted_ids = self.model.generate(input_features, language=language, task=task, num_beams=self.beam_size)
 
 			batch_transcriptions = self.processor.batch_decode(predicted_ids, skip_special_tokens=True)
 			transcriptions.extend(batch_transcriptions)
@@ -104,7 +110,8 @@ class CustomWhisper():
 			batch_size: int = 1,
 			language: str = None,
 			chunk_size: Optional[int] = 20,
-			print_progress: bool = True
+			print_progress: bool = True,
+			task: str = "transcribe",
 	) -> Dict[str, List[Dict[str, Any]]]:
 		"""
 		Transcribe a given audio array.
@@ -175,7 +182,7 @@ class CustomWhisper():
 				percent_complete = round(percent_complete, 2)
 				print(MSG["processing_batch"].format(idx + 1, total_batches, percent_complete))
 
-			batch_transcriptions = self._transcribe_segments(audio_batch, lang_code)
+			batch_transcriptions = self._transcribe_segments(audio_batch, lang_code, task=task)
 			
 			for segment_idx, transcription in enumerate(batch_transcriptions):
 				actual_segment_idx = idx * batch_size + segment_idx
@@ -288,6 +295,113 @@ def cuda_usable() -> bool:
 	return any(sm // 10 == major and sm % 10 <= minor for sm in built)
 
 
+def mps_usable() -> bool:
+	"""True on Apple Silicon macOS when PyTorch Metal (MPS) is available."""
+	mps = getattr(torch.backends, "mps", None)
+	return bool(sys.platform == "darwin" and mps is not None and mps.is_built() and mps.is_available())
+
+
+def torch_device() -> str:
+	"""Best PyTorch device: 'cuda', else 'mps' on Apple Silicon, else 'cpu'."""
+	if cuda_usable():
+		return "cuda"
+	if mps_usable():
+		return "mps"
+	return "cpu"
+
+
+# Optional Apple Silicon Metal Whisper backend (when `mlx-whisper` is installed on macOS)
+HAS_MLX = sys.platform == "darwin" and importlib.util.find_spec("mlx_whisper") is not None
+MLX_REPOS = {
+	"tiny": "mlx-community/whisper-tiny-mlx",
+	"base": "mlx-community/whisper-base-mlx",
+	"small": "mlx-community/whisper-small-mlx",
+	"medium": "mlx-community/whisper-medium-mlx",
+	"large-v3": "mlx-community/whisper-large-v3-mlx",
+	"large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+}
+
+
+class MlxWhisperModel:
+	"""Thin adapter around mlx-whisper for fast Apple Silicon Metal transcription."""
+
+	def __init__(self, model_name: str, initial_prompt: str = ""):
+		self.repo = MLX_REPOS.get(model_name, model_name)
+		self.initial_prompt = initial_prompt
+
+	def transcribe(self, audio: np.ndarray, batch_size: int = 1, language: Optional[str] = None,
+				   chunk_size: int = 20, task: str = "transcribe", **_kwargs) -> Dict[str, Any]:
+		import mlx_whisper
+		kwargs: Dict[str, Any] = {"path_or_hf_repo": self.repo, "task": task}
+		if language:
+			kwargs["language"] = language
+		if self.initial_prompt:
+			kwargs["initial_prompt"] = self.initial_prompt
+		res = mlx_whisper.transcribe(audio, **kwargs)
+		segs = [{"start": round(float(s["start"]), 3), "end": round(float(s["end"]), 3), "text": s["text"].strip()}
+				for s in res.get("segments", [])]
+		return {"segments": segs, "language": res.get("language") or language or "en"}
+
+
+class ModelRegistry:
+	"""Shared cache for ASR, word-alignment, language-ID and decoded audio across app and editor.
+
+	Keeping one registry avoids duplicating multi-GB models in memory between the Transcribe tab
+	and the subtitle editor, and guarantees "Free memory" releases everything.
+	"""
+
+	def __init__(self) -> None:
+		self.lock = threading.Lock()
+		self.asr_key: Any = None
+		self.asr_model: Any = None
+		self.align: Dict[tuple[str, str], Any] = {}
+		self.lid: Any = None
+		self.audio_key: Optional[str] = None
+		self.audio_data: Any = None
+
+	def get_audio(self, media_path: str) -> np.ndarray:
+		if self.audio_key != media_path or self.audio_data is None:
+			self.audio_data = whisperx.load_audio(media_path)
+			self.audio_key = media_path
+		return self.audio_data
+
+	def invalidate_audio(self, media_path: Optional[str] = None) -> None:
+		if media_path is None or self.audio_key == media_path:
+			self.audio_key = None
+			self.audio_data = None
+
+	def get_align(self, language: str, device: str):
+		key = (language, device)
+		if key not in self.align:
+			# Keep at most 2 alignment languages cached to bound memory
+			if len(self.align) >= 2:
+				self.align.clear()
+			try:
+				self.align[key] = load_align_model(language, device)
+			except (NotImplementedError, RuntimeError) as e:
+				if device == "mps":
+					print(f"MPS alignment load failed ({e}), falling back to CPU", flush=True)
+					return self.get_align(language, "cpu")
+				raise
+		return self.align[key]
+
+	def release_all(self) -> None:
+		self.asr_key = None
+		self.asr_model = None
+		self.align.clear()
+		self.lid = None
+		self.audio_key = None
+		self.audio_data = None
+		gc.collect()
+		if torch.cuda.is_available():
+			torch.cuda.empty_cache()
+		if mps_usable() and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+			torch.mps.empty_cache()
+
+
+REGISTRY = ModelRegistry()
+
+
 class ParakeetModel(CustomWhisper):
 	"""
 	NVIDIA Parakeet TDT (NeMo) behind the CustomWhisper interface: same VAD
@@ -322,7 +436,7 @@ class ParakeetModel(CustomWhisper):
 		self.model.change_decoding_strategy(cfg, verbose=False)
 		self.hints = hint
 
-	def _transcribe_segments(self, segments, language):
+	def _transcribe_segments(self, segments, language, task="transcribe"):
 		with torch.inference_mode():
 			hyps = self.model.transcribe(list(segments), batch_size=len(segments), verbose=False)
 		if isinstance(hyps, tuple):  # older NeMo returns (best, all) for RNNT/TDT
