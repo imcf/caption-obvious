@@ -64,8 +64,29 @@ Other tasks:
 | Command          | What it does                                        |
 | ---------------- | --------------------------------------------------- |
 | `pixi run share` | Also creates a public Gradio link (local paths off) |
-| `pixi run test`  | Runs the subtitle and memory-fallback checks        |
+| `pixi run test`  | Runs the subtitle, memory-fallback and feature checks |
 | `pixi shell`     | Opens a shell where `caption-obvious` is available  |
+
+### Headless CLI
+
+To transcribe files or folders from a script or terminal without launching the browser UI:
+
+```bash
+pixi run caption-obvious transcribe recording.mp4 -f srt,vtt --diarize --apply-glossary
+pixi run caption-obvious transcribe ./lectures/ -o ./subs --translate --mux
+```
+
+Run `pixi run caption-obvious transcribe --help` for all options (`--model`, `--language`, `--create-project`, `--burn`, `--style`, etc.).
+
+### Docker
+
+With Docker and the NVIDIA Container Toolkit installed:
+
+```bash
+docker compose up --build
+```
+
+Then open `http://localhost:7860`. Outputs, configs and model caches persist in mounted volumes (see `compose.yaml`).
 
 ### Speaker detection
 
@@ -89,12 +110,9 @@ does an `HF_TOKEN` environment variable.
 | -------- | ---------------------- | ----------------- |
 | Linux    | NVIDIA (CUDA 12.8)     | Yes               |
 | Windows  | NVIDIA (CUDA 12.8)     | No, use WSL       |
-| macOS    | None: runs on the CPU  | Yes (CPU)         |
+| macOS    | PyTorch MPS / optional MLX | Yes (MPS)     |
 
-- **macOS**: faster-whisper has no Apple GPU (Metal) support, so
-  transcription runs on the CPU, where smaller models (`small`, `base`)
-  with `int8` are much faster than `large-v3`. On a Mac, *Option*
-  replaces *Alt* and *Cmd* replaces *Ctrl* in the editor shortcuts.
+- **macOS**: PyTorch word alignment and Parakeet can use Apple Silicon Metal (MPS). `faster-whisper` runs on the CPU (where `small`/`base` with `int8` are fast), or installs of `mlx-whisper` are detected automatically for Metal-accelerated Whisper. On a Mac, *Option* replaces *Alt* and *Cmd* replaces *Ctrl* in the editor shortcuts.
 - **Windows**: NVIDIA NeMo, which Parakeet needs, does not support
   native Windows, so Parakeet is hidden there. Everything else works.
   To use Parakeet, run the app in WSL (Ubuntu) and follow the Linux
@@ -183,15 +201,22 @@ Things it does for you:
   GPUs older than the RTX 20 series are not supported by the bundled
   PyTorch, so the app uses the CPU on them.
 - *Hint words* under *Advanced* (names and terms, comma-separated, filled
-  from the editor's glossary) are used by Whisper and Parakeet alike.
+  from the editor's glossary) are used by Whisper and Parakeet alike. Turn on
+  *Apply glossary replacements automatically* to also replace known misheard
+  terms immediately after transcription.
+- Optional *Translate to English* (Whisper) and *Detect speakers* checkboxes
+  under *Advanced* work across entire batches, and a **Cancel** button stops
+  long batches cleanly.
 - Everything runs on a CPU too; the settings switch to CPU-friendly
-  precision automatically.
+  precision automatically. Models are shared between the Transcribe screen
+  and the subtitle editor, so *Free memory* releases everything at once.
 
-The **Projects** tab lists your recent editor projects and opens any
-video with an existing `.srt`, `.vtt` or `.json` file. It also searches
-every project for a word or name (each result opens the editor on that
-line), and exports several projects at once into one zip, optionally
-with burned-in videos.
+The **Projects** tab lists your recent editor projects (with disk usage),
+renames or deletes projects, and opens any video with an existing `.srt`,
+`.vtt`, `.json` or plain-text `.txt` script. It also searches every project
+for a word or name (each result opens the editor on that line), and exports
+several projects at once into one zip, optionally with instant soft-subtitled
+videos or styled burned-in videos.
 
 ### Subtitle editor
 
@@ -223,6 +248,17 @@ Other tools in the *More* menu (or `Ctrl`+`K`):
 - *Snap timings to shot changes*: finds the cuts in the video (shown as
   yellow dashes on the waveform) and moves line edges within half a
   second of a cut onto it, as subtitlers do.
+- *Shift timings (±s)*: offsets all lines (or from the current line onward)
+  to fix out-of-sync imported subtitles.
+- *Align a plain-text script*: pastes a voiceover script or lecture notes
+  and runs word alignment directly against the audio.
+- *Bilingual translation lines* & *Translate all to English (Whisper)*: edits
+  a second translation line per segment with live bilingual overlay and
+  dual-language export.
+- *Export*: choose burn-in style presets (`default`, `box`, `minimal`,
+  `large`), top/bottom position and per-speaker ASS colors, or export a
+  **video with soft subtitles** (`-c copy`, instant and lossless).
+- *Rename* or *Delete project* directly from the header title or *More* menu.
 
 The main shortcuts:
 
@@ -259,12 +295,13 @@ All code is in `src/caption_obvious/`:
   transcription (WhisperX, a Hugging Face Whisper model or Parakeet via
   NeMo), word alignment with a wav2vec2 model per language, batches and
   the out-of-memory fallback.
-- `models.py` holds the custom Whisper and Parakeet backends, which
-  share the same segment-based pipeline.
+- `models.py` holds the custom Whisper, Parakeet, optional MLX Whisper
+  backends and the shared `ModelRegistry` cache.
+- `cli.py` implements the headless `caption-obvious transcribe` batch CLI.
 - `editor.py` adds the editor's routes to Gradio's web server: project
-  storage, media streaming, waveform data, per-line re-alignment and
-  re-transcription, speaker detection, export and burn-in (ffmpeg with
-  libass).
+  storage/CRUD, media streaming, waveform data, per-line re-alignment and
+  re-transcription, script alignment, timing shifts, speaker detection,
+  translation, styled export, lossless soft-sub muxing and burn-in.
 - `static/editor.html` is the editor page, plain JavaScript with no
   dependencies. Edits save automatically; if the server is unreachable
   they are kept in the browser until it is back.
