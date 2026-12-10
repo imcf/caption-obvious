@@ -24,6 +24,7 @@ def _install_ml_stubs_if_missing() -> None:
 		torch_mod.float32 = "float32"
 		torch_mod.dtype = object
 		torch_mod.device = str
+		torch_mod.Tensor = object
 		torch_mod.cuda = types.SimpleNamespace(
 			is_available=lambda: False,
 			empty_cache=lambda: None,
